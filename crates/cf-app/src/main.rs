@@ -44,7 +44,12 @@ fn gui(args: Vec<String>) {
         Some(dev) => format!("{PRODUCT_ID}-dev-{dev}"),
         None => PRODUCT_ID.to_string(),
     };
+    let paths: Vec<std::path::PathBuf> = args.into_iter().filter(|a| !a.starts_with("--")).map(Into::into).collect();
     if !win::single_instance(&instance) {
+        // Already open (Send to, a double-click): the open window takes the files and comes to the front.
+        if !paths.is_empty() && !win::send_to_running(&instance, &paths) {
+            cf_core::log::write("files could not be handed to the open window");
+        }
         return;
     }
     cf_core::log::write(&format!("{PRODUCT_NAME} {VERSION} started"));
@@ -65,12 +70,12 @@ fn gui(args: Vec<String>) {
         centered: true,
         ..Default::default()
     };
-    let paths: Vec<std::path::PathBuf> = args.into_iter().filter(|a| !a.starts_with("--")).map(Into::into).collect();
     let result = eframe::run_native(
-        &instance,
+        &instance.clone(),
         options,
         Box::new(move |cc| {
             let mut app = app::App::new(cc);
+            app.listen_for_paths(&instance, &cc.egui_ctx);
             if !paths.is_empty() {
                 app.open_paths(paths);
             }

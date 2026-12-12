@@ -18,4 +18,7 @@ Notes for each version, newest first. The app shows the notes of the versions af
 - Batches use every core; outputs never replace an input, are written under a temporary name and renamed when
   complete, and keep the originals' dates. Pause, stop, retry the failed files.
 - Resizer3's and AudioConverter's saved settings are imported on the first start.
+- Files sent to ConvertForm while it is open (Send to, opening files with it) are added to the open window.
+- FLAC files are made at level 5, the standard every player handles; another level can be chosen in Settings, after a
+  warning that levels above 5 do not play on some car stereos.
 - Updates: signed releases on GitHub, checked at start (Settings can turn it off), installed with one click.

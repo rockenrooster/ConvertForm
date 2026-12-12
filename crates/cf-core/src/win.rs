@@ -524,3 +524,107 @@ pub fn available_memory() -> u64 {
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { 0 } else { status.ullAvailPhys }
 }
+
+// ------------------------------------------------------------------------------- files sent to the running window
+
+/// The pipe the running window listens on for files given to a later start (Send to, a double-click while it is
+/// open). Local only; other user accounts cannot write to it (a pipe's default security lets them read at most).
+fn open_pipe_name(instance: &str) -> Vec<u16> {
+    to_wide(&format!(r"\\.\pipe\{instance}.Open"))
+}
+
+/// Hands `paths` to the running instance's window. True if it took them.
+pub fn send_to_running(instance: &str, paths: &[std::path::PathBuf]) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    // UTF-16, each path ended by a NUL: every Windows path survives the trip.
+    let mut bytes = Vec::new();
+    for path in paths {
+        for unit in path.as_os_str().encode_wide().chain([0]) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let name = open_pipe_name(instance);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let pipe = unsafe { CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, null(), OPEN_EXISTING, 0, null_mut()) };
+        if pipe != INVALID_HANDLE_VALUE {
+            let mut written_all = true;
+            for chunk in bytes.chunks(32 * 1024) {
+                let mut written = 0u32;
+                if unsafe { WriteFile(pipe, chunk.as_ptr(), chunk.len() as u32, &mut written, null_mut()) } == 0 || written as usize != chunk.len() {
+                    written_all = false;
+                    break;
+                }
+            }
+            unsafe { CloseHandle(pipe) };
+            return written_all;
+        }
+        match unsafe { GetLastError() } {
+            ERROR_PIPE_BUSY => unsafe {
+                WaitNamedPipeW(name.as_ptr(), 500);
+            },
+            // The window is still starting: its pipe is not there yet.
+            ERROR_FILE_NOT_FOUND => std::thread::sleep(Duration::from_millis(100)),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Listens for files from later starts (see [send_to_running]) and calls `on_paths` with each start's files.
+pub fn listen_for_paths(instance: &str, on_paths: impl Fn(Vec<std::path::PathBuf>) + Send + 'static) {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    let name = open_pipe_name(instance);
+    let spawned = std::thread::Builder::new().name("open-files".into()).spawn(move || {
+        loop {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    0,
+                    64 * 1024,
+                    0,
+                    null(),
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                crate::log::write("the pipe for files sent to this window could not be made");
+                return;
+            }
+            let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if connected {
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 16 * 1024];
+                loop {
+                    let mut read = 0u32;
+                    let ok = unsafe { ReadFile(pipe, buffer.as_mut_ptr(), buffer.len() as u32, &mut read, null_mut()) };
+                    if ok == 0 || read == 0 || bytes.len() > 64 << 20 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read as usize]);
+                }
+                let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let paths: Vec<std::path::PathBuf> =
+                    units.split(|&u| u == 0).filter(|s| !s.is_empty()).map(|s| std::ffi::OsString::from_wide(s).into()).collect();
+                on_paths(paths);
+            }
+            unsafe {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+        }
+    });
+    if spawned.is_err() {
+        crate::log::write("the thread for files sent to this window could not start");
+    }
+}

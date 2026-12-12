@@ -60,15 +60,19 @@ WMA.
 
 ## Speed
 
-Measured on the same PC (AMD Ryzen 9 5950X, 16 cores / 32 threads) with the same inputs and settings, each tool
-running its whole batch; method, every case and the raw numbers are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-BENCHMARK_TABLE
+ConvertForm is built for big batches:
+- Images and audio convert one file per thread, largest first, with enough workers that the last files do not run
+  alone; each worker reuses its memory from file to file.
+- JPEGs are decoded straight at the size needed (shrink-on-load), re-saved at the same size without leaving YUV, and
+  turned into WebP from their YUV planes: work an RGB pipeline would spend on color conversions is skipped.
+- Videos run several encodes at once, sized to the processor and the video, because one encode rarely keeps every
+  core busy.
 
 ## Install
 
 Download `ConvertForm-Setup.exe` from the [latest release](https://github.com/rockenrooster/ConvertForm/releases/latest)
-and run it. It installs for your user only (no administrator rights) and can add ConvertForm to the *Send to* menu.
+and run it. It installs for your user only (no administrator rights) and can add ConvertForm to the *Send to* menu;
+files sent while ConvertForm is open are added to the open window.
 Or download `ConvertForm.exe` and run it from anywhere: it is the whole program.
 
 > Windows may say "Windows protected your PC", because the installer is not signed with a paid certificate.

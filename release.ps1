@@ -5,10 +5,12 @@
 #   .\release.ps1                         next build number (x.y.z.W+1)
 #   .\release.ps1 -Version 0.2.0.0        that version
 #   .\release.ps1 -AllowNew docs\x.md     files git does not know yet that go in on purpose; any other new file stops it
+#   .\release.ps1 -CommitMessage "..."    the release commit's message (default "Release v<version>")
 param(
     [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
     [string]$Version,
-    [string[]]$AllowNew = @()
+    [string[]]$AllowNew = @(),
+    [string]$CommitMessage
 )
 
 $ErrorActionPreference = "Stop"
@@ -64,7 +66,10 @@ try {
 
     RunGit add -A
     git diff --cached --quiet
-    if ($LASTEXITCODE -eq 1) { RunGit commit -q -m "Release $tag" }
+    if ($LASTEXITCODE -eq 1) {
+        $message = if ($CommitMessage) { $CommitMessage } else { "Release $tag" }
+        RunGit commit -q -m $message
+    }
     # Every commit about to go out, not only this one: one made with another git setup may carry a private address.
     $upstream = git rev-parse --abbrev-ref "$branch@{upstream}" 2>$null
     $range = if ($upstream) { "$upstream..HEAD" } else { "HEAD" }

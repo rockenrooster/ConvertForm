@@ -30,6 +30,8 @@ enum Dialog {
 }
 
 pub struct App {
+    /// Files given to later starts of the program (Send to while it is open), taken on the next frame.
+    incoming: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
     settings: Settings,
     saved_settings: Settings,
     tabs: [Tab; 3],
@@ -74,6 +76,7 @@ impl App {
         let logo = Some(cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([48, 48], icon), egui::TextureOptions::LINEAR));
         let current = settings.tab;
         App {
+            incoming: Arc::default(),
             saved_settings: settings.clone(),
             settings,
             tabs: [Tab::new(Kind::Image), Tab::new(Kind::Audio), Tab::new(Kind::Video)],
@@ -168,6 +171,15 @@ impl App {
     /// Files given on the command line or by "Open with".
     pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
         self.add_paths(paths);
+    }
+
+    /// Takes files given to later starts of the program (see win::send_to_running).
+    pub fn listen_for_paths(&mut self, instance: &str, ctx: &egui::Context) {
+        let (incoming, ctx) = (Arc::clone(&self.incoming), ctx.clone());
+        win::listen_for_paths(instance, move |paths| {
+            incoming.lock().unwrap_or_else(|e| e.into_inner()).extend(paths);
+            ctx.request_repaint();
+        });
     }
 
     fn pick_files(&mut self) {
@@ -761,6 +773,13 @@ impl eframe::App for App {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         if !dropped.is_empty() {
             self.add_paths(dropped);
+        }
+        // Files sent from another start (Send to while open).
+        let sent: Vec<PathBuf> = std::mem::take(&mut *self.incoming.lock().unwrap_or_else(|e| e.into_inner()));
+        if !sent.is_empty() {
+            self.add_paths(sent);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         for tab in &mut self.tabs {
             let added = tab.poll();
