@@ -6,6 +6,8 @@
 
 # Keys (the update signing key) stay on this machine and in the repository's secrets, wherever one is put.
 /keys/
+/vcpkg_buildtrees/
+/vcpkg_packages/
 *.pem
 *.key
 *.pfx

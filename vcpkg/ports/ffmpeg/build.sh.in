@@ -109,6 +109,14 @@ build_ffmpeg() {
 
     sh "$PATH_TO_SRC_DIR/configure" "--prefix=$PATH_TO_PACKAGE_DIR" @CONFIGURE_OPTIONS@ --arch=${BUILD_ARCH} ${!OPTION_VARIABLE} $@
 
+    # ConvertForm: FFmpeg compiles its configure line in (av*_configuration(), `ffmpeg -version`). The options stay;
+    # the paths of the PC that built it (install prefix, tools, library folders) go.
+    for CF_FILE in config.h config.mak ffbuild/config.mak; do
+        if [ -f "$CF_FILE" ]; then sed -i -E "/FFMPEG_CONFIGURATION/ s#[A-Za-z]:[/\\\\][^ '\"]*#<path>#g" "$CF_FILE"; fi
+    done
+    # The preset folder compiled into the program (unused by ConvertForm), without the install path.
+    if [ -f config.h ]; then sed -i -E "/define (FFMPEG|AVCONV)_DATADIR/ s#[A-Za-z]:[/\\\\][^ '\"]*#share/ffmpeg#g" config.h; fi
+
     echo "=== BUILDING ==="
 
     $MAKE_BINARY -j${JOBS} V=1

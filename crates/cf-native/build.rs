@@ -36,6 +36,15 @@ const SYSTEM_LIBS: &[&str] = &[
     "mf", "shlwapi", "psapi", "uuid", "dxgi", "d3d11", "d3d12", "dxguid", "vfw32", "propsys",
 ];
 
+/// MSVC writes __FILE__ (FFmpeg's assert messages) relative to the repository instead of as this PC's full path.
+fn trim_paths(build: &mut cc::Build) {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    if let Some(root) = manifest.parent().and_then(|p| p.parent()) {
+        let root = root.to_string_lossy().replace('\\', "/");
+        build.flag(format!("/d1trimfile:{}/", root.trim_end_matches('/')));
+    }
+}
+
 fn main() {
     let installed = installed_dir();
     let include = installed.join("include");
@@ -51,6 +60,7 @@ fn main() {
 
     // The C wrappers.
     let mut wrappers = cc::Build::new();
+    trim_paths(&mut wrappers);
     wrappers
         .files(["csrc/cf_image.c", "csrc/cf_av.c"])
         .include("csrc")
@@ -123,6 +133,7 @@ fn build_fftools(installed: &Path) {
         .map(|line| root.join(line))
         .collect();
     let mut build = cc::Build::new();
+    trim_paths(&mut build);
     for object in &objects {
         build.object(object);
     }

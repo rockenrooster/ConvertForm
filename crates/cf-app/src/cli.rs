@@ -53,6 +53,7 @@ Video:
   --codec h264|h265|av1|vp9|copy    --accel cpu|nvidia|amd|intel
   --container mp4|mkv|webm|mov      --crf <q>     --speed <0-6>    --max <W>x<H>
   --ten-bit | --eight-bit           (10-bit: H.265, AV1, VP9; no banding, keeps HDR)
+  --video-audio auto|copy|aac|opus|ac3|mp3|flac   --video-audio-bitrate <kbps>
   --jobs <n>              simultaneous encodes (default: from the cores)
 ";
 
@@ -304,6 +305,20 @@ fn convert(args: &[String]) -> Result<i32, String> {
                 settings.video.options.max_height = h;
             }
             "--jobs" => settings.video.options.parallel = number(value(args, &mut i, arg)?, arg)?,
+            "--video-audio" => {
+                use cf_core::video::AudioCodecChoice as A;
+                settings.video.options.audio_codec = match value(args, &mut i, arg)?.to_ascii_lowercase().as_str() {
+                    "auto" => A::Auto,
+                    "copy" => A::Copy,
+                    "aac" => A::Aac,
+                    "opus" => A::Opus,
+                    "ac3" => A::Ac3,
+                    "mp3" => A::Mp3,
+                    "flac" => A::Flac,
+                    other => return Err(format!("--video-audio: unknown '{other}'")),
+                };
+            }
+            "--video-audio-bitrate" => settings.video.options.audio_bitrate = number(value(args, &mut i, arg)?, arg)?,
             "--ten-bit" => settings.video.options.ten_bit = true,
             "--eight-bit" => settings.video.options.ten_bit = false,
             flag if flag.starts_with("--") => return Err(format!("Unknown option {flag} (see ConvertForm.exe --help)")),

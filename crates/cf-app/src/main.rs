@@ -18,7 +18,7 @@ use cf_core::{PRODUCT_ID, PRODUCT_NAME, VERSION, win};
 
 fn main() {
     // The video worker: this exe as the ffmpeg program, nothing else.
-    if std::env::var_os(cf_core::video::WORKER_ENV).is_some() {
+    if std::env::var_os(cf_core::video::WORKER_ENV).is_some_and(|v| v == "1") {
         let args: Vec<String> = std::env::args().collect();
         std::process::exit(cf_native::av::ffmpeg_main(&args));
     }

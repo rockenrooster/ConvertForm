@@ -1,7 +1,8 @@
 # Static C runtime: the exe must start on a clean Windows install with no VC++ redistributable. The native libraries
 # (vcpkg triplet x64-windows-static-release) are built with the same /MT runtime.
+# /PDBALTPATH: the exe names only its PDB file, not the folder it was built in.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/PDBALTPATH:%_PDB%"]
 
 [env]
 # Where cf-native finds the static libraries vcpkg built (vcpkg.json). An absolute path from build.ps1 or CI wins.

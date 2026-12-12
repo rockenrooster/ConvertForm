@@ -46,8 +46,10 @@ jobs:
             target/
           key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'vcpkg/native.lock') }}
 
+      # The dev profile optimizes the dependencies (the codecs) already; the release profile's fat LTO would link FFmpeg
+      # once more for every test binary.
       - name: Tests
-        run: cargo test --release --locked --workspace
+        run: cargo test --locked --workspace
 
       - name: Build and self-check
         shell: pwsh

@@ -35,6 +35,14 @@ foreach ($lib in Get-ChildItem (Join-Path $installed "lib") -Filter *.lib) {
     if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed on $($lib.Name)" }
 }
 
+# Published as it is: nothing in it may name this PC's user folder.
+foreach ($file in Get-ChildItem $stage -Recurse -File) {
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName))
+    foreach ($userPath in @($env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/'))) {
+        if ($text.IndexOf($userPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$($file.Name) contains the path $($userPath); rebuild the native libraries (build.ps1 -Deps)." }
+    }
+}
+
 $artifacts = Join-Path $root "artifacts"
 New-Item -ItemType Directory -Force $artifacts | Out-Null
 $zip = Join-Path $artifacts "native-$triplet-$hash.zip"

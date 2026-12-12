@@ -455,9 +455,10 @@ fn jpeg_to_webp_planes(data: &[u8], options: &ImageOptions, threads: u32) -> Res
     // JPEG (JFIF) stores full-range BT.601; WebP stores Y in 16-235 and chroma in 16-240.
     let luma: [u8; 256] = std::array::from_fn(|v| (16.0 + v as f32 * 219.0 / 255.0 + 0.5) as u8);
     let chroma: [u8; 256] = std::array::from_fn(|v| (128.0 + (v as f32 - 128.0) * 224.0 / 255.0 + 0.5).clamp(0.0, 255.0) as u8);
-    // Chroma is resized with a soft filter, as the RGB route's averaging of 2x2 blocks leaves it: Lanczos on the chroma
-    // planes keeps detail the eye does not see, at about 4% more bytes.
-    let chroma_filter = if options.filter == Filter::Nearest { Filter::Nearest } else { Filter::Bilinear };
+    // Chroma is resized with Catmull-Rom: measured on photos against the RGB route (libvips' Lanczos, then libwebp's
+    // averaging), Lanczos on the chroma planes kept detail the eye does not see at more bytes, and bilinear lost a
+    // little; Catmull-Rom scores better than the RGB route on every measure at the same size.
+    let chroma_filter = if options.filter == Filter::Nearest { Filter::Nearest } else { Filter::CatmullRom };
     let plane = |index: usize, planes: &mut [(Vec<u8>, u32, u32); 3], w: u32, h: u32, table: &[u8; 256]| -> Result<Raster> {
         let filter = if index == 0 { options.filter } else { chroma_filter };
         let (buffer, pw, ph) = std::mem::take(&mut planes[index]);
@@ -504,9 +505,11 @@ fn jpeg_to_webp_planes(data: &[u8], options: &ImageOptions, threads: u32) -> Res
     Ok(Some(Converted { bytes, splice: None, width, height, note: None }))
 }
 
-/// How much of a JPEG's reduction is left to the resampler after the DCT's own shrink-on-load (1: decode straight at
-/// the smallest scale that still covers the target).
-const DCT_HEADROOM: f64 = 1.0;
+/// How much of a JPEG's reduction is left to the resampler after the DCT's own shrink-on-load. The DCT shrinks block by
+/// block and aliases more than Lanczos: measured on photos, a 50% reduction done entirely by the DCT scored SSIM 0.992
+/// against 0.997 for a full decode and Lanczos. At least a 2x reduction is left to Lanczos (libvips' rule), so a
+/// shrink-on-load costs no quality.
+const DCT_HEADROOM: f64 = 2.0;
 
 /// The JPEG decode scale for a `sw` x `sh` result (see cf_native::jpeg::scale_with_headroom).
 fn dct_scale(width: u32, height: u32, sw: u32, sh: u32) -> (u32, u32) {
@@ -1107,6 +1110,16 @@ mod tests {
             let pal = quantize::palette(&raster.data, 3, 256);
             let idx = quantize::remap(&raster.data, 3, w, h, &pal, None);
             report("Wu + Floyd-Steinberg", t.elapsed().as_secs_f64() * 1e3, &pal, &idx);
+            // The error passed on, in sixteenths: less dithering, smaller GIFs.
+            for strength in [16, 14, 12, 10] {
+                let idx = quantize::remap_with(&raster.data, 3, w, h, &pal, None, strength);
+                let mut frame = gif::Frame { width: w as u16, height: h as u16, ..Default::default() };
+                frame.palette = Some(pal.iter().flatten().copied().collect());
+                frame.buffer = std::borrow::Cow::Owned(idx.clone());
+                let mut out = Vec::new();
+                gif::Encoder::new(&mut out, w as u16, h as u16, &[]).unwrap().write_frame(&frame).unwrap();
+                report(&format!("  strength {strength}/16, {} KB", out.len() / 1024), 0.0, &pal, &idx);
+            }
             let mut rgba = raster.clone().to_rgba();
             let t = std::time::Instant::now();
             let frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba.data, 10);

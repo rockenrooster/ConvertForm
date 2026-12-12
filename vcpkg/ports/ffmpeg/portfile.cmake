@@ -1093,5 +1093,10 @@ if("ffmpeg" IN_LIST FEATURES AND (NOT VCPKG_BUILD_TYPE OR VCPKG_BUILD_TYPE STREQ
             file(COPY_FILE "${cf_root}/${cf_header}" "${cf_out}/${cf_header}")
         endforeach()
     endforeach()
-    file(COPY_FILE "${cf_build}/ffbuild/config.mak" "${cf_out}/config.mak")
+    # Only the compiler flags the app needs (cf-native's build.rs reads CPPFLAGS and CFLAGS): the rest of config.mak
+    # names this PC's folders.
+    file(STRINGS "${cf_build}/ffbuild/config.mak" cf_flag_lines REGEX "^(CPPFLAGS|CFLAGS)=")
+    list(JOIN cf_flag_lines "\n" cf_flag_text)
+    string(REGEX REPLACE "[A-Za-z]:[/\\][^ ]*" "<path>" cf_flag_text "${cf_flag_text}")
+    file(WRITE "${cf_out}/config.mak" "${cf_flag_text}\n")
 endif()

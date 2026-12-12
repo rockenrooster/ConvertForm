@@ -111,20 +111,37 @@ if ($Deps -or !(Test-Path (Join-Path $installed "share\ffmpeg\fftools-src\source
     if (!$env:VCPKG_DOWNLOADS) { $env:VCPKG_DOWNLOADS = Join-Path $env:LOCALAPPDATA "vcpkg\downloads" }
     New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS | Out-Null
     Push-Location $root
-    try { Run $vcpkg install --triplet $triplet "--x-install-root=$(Join-Path $root 'vcpkg_installed')" }
+    # Build trees and packages inside the repository: the overlay triplet (vcpkg\triplets) trims this folder from
+    # __FILE__, so the libraries carry no folder names of this PC.
+    try {
+        Run $vcpkg install --triplet $triplet "--x-install-root=$(Join-Path $root 'vcpkg_installed')" `
+            "--x-buildtrees-root=$(Join-Path $root 'vcpkg_buildtrees')" "--x-packages-root=$(Join-Path $root 'vcpkg_packages')"
+    }
     finally { Pop-Location }
 }
 
 # ------------------------------------------------------------------------------------------------------------ the exe
 # From the repository root, where .cargo\config.toml (static C runtime) and rust-toolchain.toml are.
+# Source paths the program keeps for panic messages are rewritten: no user folder of this PC goes out in the exe.
+# (Added on the command line, merged with .cargo\config.toml's flags, so no path of this PC is in the repository.)
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+# The last matching mapping wins: the general one first.
+$remaps = @(@($env:USERPROFILE, "~"), @($cargoHome, "cargo"), @($rustupHome, "rustup"), @($root, "ConvertForm")) |
+    ForEach-Object { "'--remap-path-prefix=$($_[0])=$($_[1])'" }
+$rustflags = "target.x86_64-pc-windows-msvc.rustflags=[$($remaps -join ', ')]"
 Push-Location $root
-try { Run cargo build --release --locked -p cf-app }
+try { Run cargo build --release --locked -p cf-app --config $rustflags }
 finally { Pop-Location }
 $builtExe = Join-Path $root "target\release\ConvertForm.exe"
 
 # The exe must start on a clean Windows: no Visual C++ runtime DLLs.
 $exeText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($builtExe))
 if ($exeText -match '(?i)vcruntime\d+\.dll|msvcp\d+\.dll|api-ms-win-crt-') { throw "ConvertForm.exe links the C runtime dynamically; .cargo\config.toml was not applied." }
+# Published as it is: it must not name this PC's user folder (a path kept for messages, a build tool's location).
+foreach ($userPath in @($env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/'))) {
+    if ($exeText.IndexOf($userPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "ConvertForm.exe contains the path $($userPath)." }
+}
 $check = Start-Process $builtExe -ArgumentList "--self-check" -NoNewWindow -Wait -PassThru
 if ($check.ExitCode -ne 0) { throw "ConvertForm.exe --self-check failed with exit code $($check.ExitCode)" }
 
@@ -154,4 +171,4 @@ if (!$iscc) {
 Run $iscc /Q "/DAppVersion=$newVersion" "/DSourceExe=$builtExe" "/DOutputDir=$artifacts" (Join-Path $root "installer\ConvertForm.iss")
 "$((Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant())  ConvertForm-Setup.exe" | Set-Content "$setup.sha256"
 Write-SignedUpdateManifest -Version $newVersion -SetupPath $setup -ManifestPath $manifest -SignaturePath $signature
-Write-Host "Built $newVersion: ConvertForm.exe $size MB, ConvertForm-Setup.exe $([math]::Round((Get-Item $setup).Length / 1MB, 1)) MB" -ForegroundColor Green
+Write-Host "Built $($newVersion): ConvertForm.exe $size MB, ConvertForm-Setup.exe $([math]::Round((Get-Item $setup).Length / 1MB, 1)) MB" -ForegroundColor Green
