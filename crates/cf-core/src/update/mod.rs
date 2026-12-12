@@ -118,7 +118,9 @@ pub fn notes_between(changelog: &str, current: Version, latest: Version) -> Vec<
     let mut keep = false;
     for line in changelog.lines() {
         if let Some(heading) = line.strip_prefix("## ") {
-            let version = Version::parse(heading);
+            // "## 1.2.3.4", "## 1.2.3.4 (2026-12-12)", "## [1.2.3.4]": the version is the first word.
+            let first = heading.split_whitespace().next().unwrap_or("");
+            let version = Version::parse(first.trim_start_matches('[').trim_end_matches(']'));
             keep = version.is_some_and(|v| v > current && v <= latest);
             if let Some(version) = version.filter(|_| keep) {
                 out.push(VersionNotes { version, items: Vec::new() });
@@ -847,7 +849,7 @@ mod tests {
     fn an_update_brings_its_notes_and_is_offered_without_them() {
         let release = Release::new();
         let mut responses = release.responses();
-        responses.push((changelog_url("v9.9.9.9"), (200, b"## 9.9.9.9\n\n- Big news.\n\n## 0.3.0.0\n\n- Older news.\n\n## 0.1.0.0\n\n- Ancient.\n".to_vec())));
+        responses.push((changelog_url("v9.9.9.9"), (200, b"## 9.9.9.9\n\n- Big news.\n\n## 0.3.0.0 (2026-12-12)\n\n- Older news.\n\n## [0.1.0.0]\n\n- Ancient.\n".to_vec())));
         let result = check_release(&FakeServer::new(responses), Version([0, 2, 0, 0]), &release.pem());
         assert!(result.can_download);
         assert_eq!(result.notes.iter().map(|n| n.items.join(" ")).collect::<Vec<_>>(), vec!["Big news.", "Older news."]);

@@ -4,7 +4,7 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
-## 0.1.0.0 (2026-12-12)
+## 0.1.0.0
 
 - First release: images, audio and video converted in batches by one small program with no runtime to install.
 - Images: JPEG, PNG, WebP, HEIC/HEIF, AVIF, JPEG XL, TIFF, GIF, BMP, ICO, TGA, QOI and PNM in; JPEG, WebP, JPEG XL,

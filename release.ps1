@@ -54,8 +54,8 @@ try {
     $section = [regex]::Match($changelog, "(?ms)^## Unreleased\s*\r?\n(.*?)(?=^## |\z)")
     if (!$section.Success -or !$section.Groups[1].Value.Trim()) { throw "CHANGELOG.md has no notes under '## Unreleased'." }
     $notes = $section.Groups[1].Value.Trim()
-    $date = (Get-Date).ToString("yyyy-MM-dd")
-    $changelog = $changelog.Remove($section.Index, $section.Length).Insert($section.Index, "## Unreleased`n`n## $Version ($date)`n`n$notes`n`n")
+    # The heading is the version alone: installed copies read the notes of the versions after theirs from it.
+    $changelog = $changelog.Remove($section.Index, $section.Length).Insert($section.Index, "## Unreleased`n`n## $Version`n`n$notes`n`n")
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot "CHANGELOG.md"), $changelog, [Text.UTF8Encoding]::new($false))
 
     & .\build.ps1 -Version $Version
@@ -71,9 +71,11 @@ try {
         RunGit commit -q -m $message
     }
     # Every commit about to go out, not only this one: one made with another git setup may carry a private address.
-    $upstream = git rev-parse --abbrev-ref "$branch@{upstream}" 2>$null
+    $upstream = git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null
+    if ($LASTEXITCODE -ne 0) { $upstream = $null }
     $range = if ($upstream) { "$upstream..HEAD" } else { "HEAD" }
     $people = @(git log $range --format="%ae%n%ce%n%an%n%cn")
+    if ($LASTEXITCODE -ne 0) { throw "git log $range failed: the commits to push could not be checked." }
     $private = @($people | Sort-Object -Unique | Where-Object { $_ -and $_ -ne $email -and $_ -ne $login })
     if ($private) { throw "Names or addresses other than $login and its noreply address are in the commits to push: $($private -join ', ')." }
     RunGit push -u origin $branch
