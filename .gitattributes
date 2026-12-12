@@ -1,0 +1,7 @@
+# Text files are stored with LF and checked out as the platform likes.
+* text=auto
+*.ico binary
+*.png binary
+*.rgba binary
+# The vcpkg overlay ports are copies of upstream files and patches: byte for byte, never line-converted.
+vcpkg/ports/** -text

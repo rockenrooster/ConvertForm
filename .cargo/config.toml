@@ -1,0 +1,8 @@
+# Static C runtime: the exe must start on a clean Windows install with no VC++ redistributable. The native libraries
+# (vcpkg triplet x64-windows-static-release) are built with the same /MT runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Where cf-native finds the static libraries vcpkg built (vcpkg.json). An absolute path from build.ps1 or CI wins.
+CONVERTFORM_VCPKG_INSTALLED = { value = "vcpkg_installed/x64-windows-static-release", relative = true }

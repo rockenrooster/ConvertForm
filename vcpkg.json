@@ -1,0 +1,46 @@
+{
+  "$comment": "Native libraries ConvertForm links statically (triplet x64-windows-static-release). FFmpeg and x265 come from the overlay ports in vcpkg/ports (SVT-AV1 support; 8/10/12-bit x265).",
+  "name": "convertform",
+  "version-string": "0.1.0",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avfilter",
+        "avformat",
+        "swresample",
+        "swscale",
+        "ffmpeg",
+        "gpl",
+        "x264",
+        "x265",
+        "svt-av1",
+        "dav1d",
+        "vpx",
+        "opus",
+        "mp3lame",
+        "vorbis",
+        "soxr",
+        "nvcodec",
+        "amf",
+        "qsv",
+        "zlib"
+      ]
+    },
+    "libjpeg-turbo",
+    {
+      "name": "libheif",
+      "default-features": false
+    },
+    {
+      "name": "libavif",
+      "features": [
+        "dav1d"
+      ]
+    },
+    "libjxl",
+    "libwebp"
+  ]
+}

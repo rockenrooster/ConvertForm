@@ -1,0 +1,19 @@
+{
+  "name": "x265",
+  "version": "4.1",
+  "port-version": 101,
+  "description": "x265 HEVC encoder, built as one static library with the 8-, 10- and 12-bit encoders (ConvertForm overlay).",
+  "homepage": "https://bitbucket.org/multicoreware/x265_git/",
+  "license": "GPL-2.0-or-later",
+  "supports": "!uwp & !xbox",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    {
+      "name": "vcpkg-cmake-get-vars",
+      "host": true
+    }
+  ]
+}

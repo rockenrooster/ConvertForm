@@ -1,0 +1,22 @@
+# Builds
+/target/
+/artifacts/
+/vcpkg_installed/
+/ConvertForm.exe
+
+# Keys (the update signing key) stay on this machine and in the repository's secrets, wherever one is put.
+/keys/
+*.pem
+*.key
+*.pfx
+
+# Test corpora and benchmark outputs: generated, large, or the owner's own files.
+/tools/corpus/out/
+/tools/bench/out/
+/tools/bench/originals/
+*.log
+
+# Editors
+/.vs/
+/.vscode/
+/.claude/settings.local.json

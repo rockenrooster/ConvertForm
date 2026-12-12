@@ -1,0 +1,14 @@
+[package]
+name = "cf-native"
+version = "0.0.0"
+description = "ConvertForm's native layer: libjpeg-turbo, libwebp, libheif, libavif, libjxl and FFmpeg, linked statically."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+links = "convertform_native"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

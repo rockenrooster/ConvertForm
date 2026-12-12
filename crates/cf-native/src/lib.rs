@@ -1,0 +1,363 @@
+//! Safe Rust over the native codecs: libjpeg-turbo (TurboJPEG 3 API, called directly), and the C wrappers in
+//! `csrc/` for libwebp, libheif, libavif, libjxl and FFmpeg. Decoded pixels arrive in Rust-owned `Vec`s (the C side
+//! allocates them through [cf_rust_alloc]), so nothing is copied twice.
+
+pub mod av;
+pub mod jpeg;
+
+use std::ffi::{CStr, c_char, c_int};
+use std::ptr::null_mut;
+
+/// A decoded 8-bit image: 1 (gray), 3 (RGB) or 4 (RGBA, straight alpha) channels, rows packed.
+#[derive(Clone, Debug, Default)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    /// The EXIF orientation (1-8) still to apply to the pixels; 1 when the decoder applied it.
+    pub orientation: u8,
+    pub pixels: Vec<u8>,
+    pub icc: Option<Vec<u8>>,
+    /// TIFF-structured EXIF, without the "Exif\0\0" header.
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Option<Vec<u8>>,
+}
+
+/// Metadata to write into an encoded file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meta<'a> {
+    pub icc: Option<&'a [u8]>,
+    pub exif: Option<&'a [u8]>,
+    pub xmp: Option<&'a [u8]>,
+}
+
+/// A failure from a codec, with its message.
+pub type Result<T> = std::result::Result<T, String>;
+
+/// Pixel buffers for the C side, from Rust's global allocator (so [Image::pixels] can own them without a copy).
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_rust_alloc(size: usize) -> *mut u8 {
+    let Ok(layout) = std::alloc::Layout::array::<u8>(size.max(1)) else { return null_mut() };
+    unsafe { std::alloc::alloc(layout) }
+}
+
+/// Frees a buffer from [cf_rust_alloc] that Rust never took over (a failed decode).
+///
+/// # Safety
+/// `p` must come from [cf_rust_alloc] with the same `size`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cf_rust_free(p: *mut u8, size: usize) {
+    if p.is_null() {
+        return;
+    }
+    if let Ok(layout) = std::alloc::Layout::array::<u8>(size.max(1)) {
+        unsafe { std::alloc::dealloc(p, layout) };
+    }
+}
+
+#[repr(C)]
+pub(crate) struct CfImage {
+    width: u32,
+    height: u32,
+    channels: u32,
+    orientation: u32,
+    pixels: *mut u8,
+    pixels_size: usize,
+    icc: *mut u8,
+    icc_size: usize,
+    exif: *mut u8,
+    exif_size: usize,
+    xmp: *mut u8,
+    xmp_size: usize,
+}
+
+impl CfImage {
+    fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            channels: 0,
+            orientation: 1,
+            pixels: null_mut(),
+            pixels_size: 0,
+            icc: null_mut(),
+            icc_size: 0,
+            exif: null_mut(),
+            exif_size: 0,
+            xmp: null_mut(),
+            xmp_size: 0,
+        }
+    }
+
+    /// Takes the pixels over (no copy) and copies the metadata out, then frees what is left on the C side.
+    fn into_image(mut self) -> Image {
+        let pixels = if self.pixels.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: allocated by cf_rust_alloc with exactly pixels_size bytes, all written by the decoder.
+            unsafe { Vec::from_raw_parts(self.pixels, self.pixels_size, self.pixels_size.max(1)) }
+        };
+        self.pixels = null_mut();
+        self.pixels_size = 0;
+        let bytes = |p: *mut u8, n: usize| (!p.is_null() && n > 0).then(|| unsafe { std::slice::from_raw_parts(p, n) }.to_vec());
+        let image = Image {
+            width: self.width,
+            height: self.height,
+            channels: self.channels,
+            orientation: self.orientation.clamp(1, 8) as u8,
+            pixels,
+            icc: bytes(self.icc, self.icc_size),
+            exif: bytes(self.exif, self.exif_size),
+            xmp: bytes(self.xmp, self.xmp_size),
+        };
+        unsafe { cf_image_free(&mut self) };
+        image
+    }
+}
+
+#[repr(C)]
+pub(crate) struct CfMeta {
+    icc: *const u8,
+    icc_size: usize,
+    exif: *const u8,
+    exif_size: usize,
+    xmp: *const u8,
+    xmp_size: usize,
+}
+
+impl CfMeta {
+    fn from(meta: &Meta) -> Self {
+        let part = |b: Option<&[u8]>| b.filter(|b| !b.is_empty()).map_or((std::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
+        let (icc, icc_size) = part(meta.icc);
+        let (exif, exif_size) = part(meta.exif);
+        let (xmp, xmp_size) = part(meta.xmp);
+        Self { icc, icc_size, exif, exif_size, xmp, xmp_size }
+    }
+}
+
+#[repr(C)]
+struct CfWebpOptions {
+    quality: f32,
+    method: c_int,
+    lossless: c_int,
+    near_lossless: c_int,
+    exact: c_int,
+    threads: c_int,
+    sharp_yuv: c_int,
+    alpha_quality: c_int,
+}
+
+#[repr(C)]
+struct CfJxlOptions {
+    distance: f32,
+    effort: c_int,
+    threads: c_int,
+}
+
+unsafe extern "C" {
+    fn cf_free(p: *mut std::ffi::c_void);
+    fn cf_image_free(image: *mut CfImage);
+    fn cf_webp_info(data: *const u8, size: usize, width: *mut u32, height: *mut u32, has_alpha: *mut c_int, animated: *mut c_int) -> c_int;
+    fn cf_webp_decode(data: *const u8, size: usize, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
+    fn cf_webp_encode(
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        channels: u32,
+        options: *const CfWebpOptions,
+        meta: *const CfMeta,
+        out: *mut *mut u8,
+        out_size: *mut usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn cf_heif_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
+    fn cf_heif_info(data: *const u8, size: usize, width: *mut u32, height: *mut u32) -> c_int;
+    fn cf_avif_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
+    fn cf_jxl_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
+    fn cf_jxl_encode(
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        channels: u32,
+        options: *const CfJxlOptions,
+        meta: *const CfMeta,
+        out: *mut *mut u8,
+        out_size: *mut usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn cf_jxl_from_jpeg(jpeg: *const u8, size: usize, effort: c_int, threads: c_int, out: *mut *mut u8, out_size: *mut usize, err: *mut c_char, errlen: usize) -> c_int;
+}
+
+pub(crate) struct ErrBuf([u8; 512]);
+
+impl ErrBuf {
+    pub(crate) fn new() -> Self {
+        Self([0; 512])
+    }
+
+    pub(crate) fn ptr(&mut self) -> *mut c_char {
+        self.0.as_mut_ptr().cast()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn text(&self, fallback: &str) -> String {
+        let text = CStr::from_bytes_until_nul(&self.0).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        if text.trim().is_empty() { fallback.to_string() } else { text }
+    }
+}
+
+/// Takes over a buffer the C side allocated with malloc, as a Vec (copied, then freed).
+fn take_malloc(p: *mut u8, size: usize) -> Vec<u8> {
+    if p.is_null() {
+        return Vec::new();
+    }
+    let out = unsafe { std::slice::from_raw_parts(p, size) }.to_vec();
+    unsafe { cf_free(p.cast()) };
+    out
+}
+
+fn decode_with(
+    decode: unsafe extern "C" fn(*const u8, usize, c_int, *mut CfImage, *mut c_char, usize) -> c_int,
+    data: &[u8],
+    threads: u32,
+    what: &str,
+) -> Result<Image> {
+    let mut image = CfImage::empty();
+    let mut err = ErrBuf::new();
+    let rc = unsafe { decode(data.as_ptr(), data.len(), threads.max(1) as c_int, &mut image, err.ptr(), err.len()) };
+    if rc != 0 {
+        return Err(err.text(&format!("The {what} file could not be read.")));
+    }
+    Ok(image.into_image())
+}
+
+pub mod webp {
+    use super::*;
+
+    pub struct Info {
+        pub width: u32,
+        pub height: u32,
+        pub has_alpha: bool,
+        pub animated: bool,
+    }
+
+    pub fn info(data: &[u8]) -> Option<Info> {
+        let (mut width, mut height, mut alpha, mut animated) = (0u32, 0u32, 0, 0);
+        (unsafe { cf_webp_info(data.as_ptr(), data.len(), &mut width, &mut height, &mut alpha, &mut animated) } == 0).then_some(Info {
+            width,
+            height,
+            has_alpha: alpha != 0,
+            animated: animated != 0,
+        })
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Image> {
+        let mut image = CfImage::empty();
+        let mut err = ErrBuf::new();
+        let rc = unsafe { cf_webp_decode(data.as_ptr(), data.len(), &mut image, err.ptr(), err.len()) };
+        if rc != 0 {
+            return Err(err.text("The WebP file could not be read."));
+        }
+        Ok(image.into_image())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Options {
+        pub quality: f32,
+        pub method: u8,
+        pub lossless: bool,
+        /// 0-99 for near-lossless; None for off.
+        pub near_lossless: Option<u8>,
+        pub exact: bool,
+        pub threads: bool,
+        pub sharp_yuv: bool,
+        pub alpha_quality: u8,
+    }
+
+    pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {
+        let native = CfWebpOptions {
+            quality: options.quality,
+            method: options.method as c_int,
+            lossless: options.lossless as c_int,
+            near_lossless: options.near_lossless.map_or(100, |v| v.min(99) as c_int),
+            exact: options.exact as c_int,
+            threads: options.threads as c_int,
+            sharp_yuv: options.sharp_yuv as c_int,
+            alpha_quality: options.alpha_quality as c_int,
+        };
+        let meta = CfMeta::from(meta);
+        let (mut out, mut size) = (null_mut(), 0usize);
+        let mut err = ErrBuf::new();
+        let rc = unsafe { cf_webp_encode(pixels.as_ptr(), width, height, channels, &native, &meta, &mut out, &mut size, err.ptr(), err.len()) };
+        if rc != 0 {
+            return Err(err.text("The WebP encoder failed."));
+        }
+        Ok(take_malloc(out, size))
+    }
+}
+
+pub mod heif {
+    use super::*;
+
+    /// The size as displayed (rotations applied).
+    pub fn info(data: &[u8]) -> Option<(u32, u32)> {
+        let (mut width, mut height) = (0u32, 0u32);
+        (unsafe { cf_heif_info(data.as_ptr(), data.len(), &mut width, &mut height) } == 0 && width > 0 && height > 0).then_some((width, height))
+    }
+
+    pub fn decode(data: &[u8], threads: u32) -> Result<Image> {
+        decode_with(cf_heif_decode, data, threads, "HEIF")
+    }
+}
+
+pub mod avif {
+    use super::*;
+
+    pub fn decode(data: &[u8], threads: u32) -> Result<Image> {
+        decode_with(cf_avif_decode, data, threads, "AVIF")
+    }
+}
+
+pub mod jxl {
+    use super::*;
+
+    pub fn decode(data: &[u8], threads: u32) -> Result<Image> {
+        decode_with(cf_jxl_decode, data, threads, "JPEG XL")
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Options {
+        /// 0 = lossless; 1.0 is visually lossless.
+        pub distance: f32,
+        pub effort: u8,
+        pub threads: u32,
+    }
+
+    pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {
+        let native = CfJxlOptions { distance: options.distance, effort: options.effort as c_int, threads: options.threads.max(1) as c_int };
+        let meta = CfMeta::from(meta);
+        let (mut out, mut size) = (null_mut(), 0usize);
+        let mut err = ErrBuf::new();
+        let rc = unsafe { cf_jxl_encode(pixels.as_ptr(), width, height, channels, &native, &meta, &mut out, &mut size, err.ptr(), err.len()) };
+        if rc != 0 {
+            return Err(err.text("The JPEG XL encoder failed."));
+        }
+        Ok(take_malloc(out, size))
+    }
+
+    /// A JPEG re-packed as JPEG XL without any loss (about 20% smaller; the JPEG can be rebuilt exactly).
+    pub fn from_jpeg(jpeg: &[u8], effort: u8, threads: u32) -> Result<Vec<u8>> {
+        let (mut out, mut size) = (null_mut(), 0usize);
+        let mut err = ErrBuf::new();
+        let rc = unsafe { cf_jxl_from_jpeg(jpeg.as_ptr(), jpeg.len(), effort as c_int, threads.max(1) as c_int, &mut out, &mut size, err.ptr(), err.len()) };
+        if rc != 0 {
+            return Err(err.text("This JPEG cannot be re-packed as JPEG XL."));
+        }
+        Ok(take_malloc(out, size))
+    }
+}

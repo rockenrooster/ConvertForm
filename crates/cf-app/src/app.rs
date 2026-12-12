@@ -1,0 +1,738 @@
+//! The window: a header with the three tabs, the file list, the settings column, and a footer with the batch's
+//! progress and the Convert button. Files dropped anywhere go to the tab they belong to.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
+
+use cf_core::batch::Shared;
+use cf_core::input::{self, Kind};
+use cf_core::settings::Settings;
+use cf_core::update::{UpdateCheckResult, UpdateService, Version};
+use cf_core::util::{human_bytes, human_duration};
+use cf_core::{PRODUCT_NAME, VERSION, win};
+
+use crate::tab::Tab;
+use crate::{list, panels, theme};
+
+enum Dialog {
+    None,
+    Settings,
+    About,
+    Update,
+    CloseWhileRunning,
+    Message(String, String),
+}
+
+pub struct App {
+    settings: Settings,
+    saved_settings: Settings,
+    tabs: [Tab; 3],
+    current: Kind,
+    dialog: Dialog,
+    toast: Option<(String, Instant)>,
+    updater: Arc<UpdateService>,
+    update_checked: bool,
+    started: Instant,
+    installing: bool,
+    close_confirmed: bool,
+    taskbar: Option<win::Taskbar>,
+    logo: Option<egui::TextureHandle>,
+    last_save: Instant,
+}
+
+fn tab_index(kind: Kind) -> usize {
+    match kind {
+        Kind::Image => 0,
+        Kind::Audio => 1,
+        Kind::Video => 2,
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext) -> App {
+        theme::install(&cc.egui_ctx);
+        let settings = Settings::load();
+        let _ = settings.save();
+        cf_core::video::detect_gpus_in_background();
+        let updater = Arc::new(UpdateService::new(Version::parse(VERSION).unwrap_or_default()));
+        let ctx = cc.egui_ctx.clone();
+        updater.set_status_callback(move || ctx.request_repaint());
+        let icon = include_bytes!("../assets/icon_48.rgba");
+        let logo = Some(cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([48, 48], icon), egui::TextureOptions::LINEAR));
+        let current = settings.tab;
+        App {
+            saved_settings: settings.clone(),
+            settings,
+            tabs: [Tab::new(Kind::Image), Tab::new(Kind::Audio), Tab::new(Kind::Video)],
+            current,
+            dialog: Dialog::None,
+            toast: None,
+            updater,
+            update_checked: false,
+            started: Instant::now(),
+            installing: false,
+            close_confirmed: false,
+            taskbar: win::Taskbar::new(),
+            logo,
+            last_save: Instant::now(),
+        }
+    }
+
+    fn tab(&self) -> &Tab {
+        &self.tabs[tab_index(self.current)]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[tab_index(self.current)]
+    }
+
+    fn any_running(&self) -> bool {
+        self.tabs.iter().any(Tab::is_running)
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    /// Files dropped on the window or picked: each goes to the tab of its kind; the current tab first.
+    fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        // Folders are scanned by the current tab; loose files are routed by kind.
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
+        let current = self.current;
+        let mut routed: [Vec<PathBuf>; 3] = Default::default();
+        for file in files {
+            match input::kind_of(&file) {
+                Some(kind) if self.tabs[tab_index(current)].accepts(kind) => routed[tab_index(current)].push(file),
+                Some(kind) => routed[tab_index(kind)].push(file),
+                None => {}
+            }
+        }
+        if !folders.is_empty() {
+            // A folder goes to every tab that finds something in it; the current tab scans first.
+            for kind in Kind::ALL {
+                self.tabs[tab_index(kind)].add_paths(folders.clone());
+            }
+        }
+        let mut moved_to = None;
+        for kind in Kind::ALL {
+            let list = std::mem::take(&mut routed[tab_index(kind)]);
+            if !list.is_empty() {
+                if kind != current && routed[tab_index(current)].is_empty() && folders.is_empty() {
+                    moved_to = Some(kind);
+                }
+                self.tabs[tab_index(kind)].add_paths(list);
+            }
+        }
+        if let Some(kind) = moved_to.filter(|_| self.tabs[tab_index(current)].files.is_empty()) {
+            self.current = kind;
+        }
+    }
+
+    /// Files given on the command line or by "Open with".
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        self.add_paths(paths);
+    }
+
+    fn pick_files(&mut self) {
+        let filter: (&str, &[&str]) = match self.current {
+            Kind::Image => ("Images", input::IMAGE_EXTENSIONS),
+            Kind::Audio => ("Audio", input::AUDIO_EXTENSIONS),
+            Kind::Video => ("Video", input::VIDEO_EXTENSIONS),
+        };
+        if let Some(files) = rfd::FileDialog::new().add_filter(filter.0, filter.1).add_filter("All files", &["*"]).pick_files() {
+            self.tabs[tab_index(self.current)].add_paths(files);
+        }
+    }
+
+    fn pick_folder(&mut self) {
+        if let Some(folders) = rfd::FileDialog::new().pick_folders() {
+            self.tabs[tab_index(self.current)].add_paths(folders);
+        }
+    }
+
+    fn start(&mut self, retry: bool) {
+        let kind = self.current;
+        let only = retry.then(|| self.tab().failed_indices());
+        let settings = self.settings.clone();
+        let result = self.tabs[tab_index(kind)].start(&settings, only.as_deref());
+        if let Err(error) = result {
+            self.dialog = Dialog::Message("Cannot start".into(), error.message);
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------- header
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.set_height(44.0);
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(28.0)));
+            }
+            ui.label(RichText::new(PRODUCT_NAME).font(theme::semibold(18.0)).color(theme::TEXT));
+            ui.add_space(18.0);
+            for kind in Kind::ALL {
+                let tab = &self.tabs[tab_index(kind)];
+                let selected = self.current == kind;
+                let accent = theme::accent(kind);
+                let count = tab.files.len();
+                let mut text = format!("{}", kind.label());
+                if count > 0 {
+                    text.push_str(&format!("  {count}"));
+                }
+                let running = tab.is_running();
+                let label = RichText::new(text).font(theme::semibold(14.0)).color(if selected { Color32::WHITE } else { theme::QUIET });
+                let button = egui::Button::new(label)
+                    .fill(if selected { accent.gamma_multiply(0.22) } else { Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::new(1.0, if selected { accent } else { Color32::TRANSPARENT }))
+                    .corner_radius(16)
+                    .min_size(Vec2::new(96.0, 30.0));
+                let response = ui.add(button);
+                if running {
+                    // A small dot in the tab's color: this tab is converting.
+                    let c = response.rect.right_top() + Vec2::new(-8.0, 8.0);
+                    ui.painter().circle_filled(c, 3.5, accent);
+                }
+                if response.clicked() {
+                    self.current = kind;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("ⓘ").size(16.0)).min_size(Vec2::splat(30.0))).on_hover_text("About").clicked() {
+                    self.dialog = Dialog::About;
+                }
+                if ui.add(egui::Button::new(RichText::new("⚙").size(16.0)).min_size(Vec2::splat(30.0))).on_hover_text("Settings").clicked() {
+                    self.dialog = Dialog::Settings;
+                }
+                if let Some(result) = self.updater.last_result().filter(|r| r.can_download) {
+                    let text = format!("Update to {}", result.latest_version_text);
+                    let button = egui::Button::new(RichText::new(text).color(Color32::from_rgb(8, 12, 20)).font(theme::semibold(13.0))).fill(theme::GOOD).corner_radius(14);
+                    if ui.add(button).clicked() {
+                        self.dialog = Dialog::Update;
+                    }
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------------------- list
+
+    fn empty_state(&mut self, ui: &mut egui::Ui) {
+        let accent = theme::accent(self.current);
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let rect = ui.available_rect_before_wrap().shrink(8.0);
+        let stroke = egui::Stroke::new(if hovering { 2.0 } else { 1.5 }, if hovering { accent } else { theme::HAIRLINE_HOVER });
+        ui.painter().rect_filled(rect, 14, if hovering { accent.gamma_multiply(0.08) } else { theme::BG });
+        dashed_rect(ui.painter(), rect, stroke);
+        let center = rect.center();
+        let (title, what) = match self.current {
+            Kind::Image => ("Drop photos and pictures here", "JPEG · PNG · HEIC · WebP · AVIF · JPEG XL · TIFF · GIF · BMP · ICO"),
+            Kind::Audio => ("Drop music and audio here", "MP3 · FLAC · WAV · AAC/M4A · Opus · Ogg · WMA · ALAC · AIFF · and video soundtracks"),
+            Kind::Video => ("Drop videos here", "MP4 · MKV · MOV · AVI · WebM · TS · WMV · and most others"),
+        };
+        ui.painter().text(center - Vec2::new(0.0, 36.0), egui::Align2::CENTER_CENTER, title, theme::semibold(22.0), theme::TEXT);
+        ui.painter().text(center - Vec2::new(0.0, 8.0), egui::Align2::CENTER_CENTER, what, egui::FontId::proportional(13.0), theme::QUIET);
+        ui.painter().text(center + Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, "Folders are searched, sub-folders too.", egui::FontId::proportional(13.0), theme::FAINT);
+        let buttons = egui::Rect::from_center_size(center + Vec2::new(0.0, 62.0), Vec2::new(260.0, 34.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(buttons), |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new("Add files…").min_size(Vec2::new(120.0, 32.0))).clicked() {
+                    self.pick_files();
+                }
+                if ui.add(egui::Button::new("Add a folder…").min_size(Vec2::new(120.0, 32.0))).clicked() {
+                    self.pick_folder();
+                }
+            });
+        });
+    }
+
+    fn list_area(&mut self, ui: &mut egui::Ui) {
+        let running = self.tab().is_running();
+        ui.horizontal(|ui| {
+            if ui.button("Add files…").clicked() {
+                self.pick_files();
+            }
+            if ui.button("Add a folder…").clicked() {
+                self.pick_folder();
+            }
+            let tab = self.tab_mut();
+            if ui.add_enabled(!running && !tab.selected.is_empty(), egui::Button::new("Remove")).on_hover_text("Remove the selected files from the list (Delete)").clicked() {
+                tab.remove_selected();
+            }
+            if ui.add_enabled(!running, egui::Button::new("Clear")).on_hover_text("Empty the list (the files stay where they are)").clicked() {
+                tab.clear();
+            }
+            ui.separator();
+            list::filters(ui, tab);
+            if tab.is_adding() {
+                ui.spinner();
+                ui.label(RichText::new("Reading folders…").color(theme::QUIET));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(human_bytes(tab.total_size())).color(theme::QUIET));
+            });
+        });
+        ui.add_space(4.0);
+        let tab = &mut self.tabs[tab_index(self.current)];
+        let action = list::show(ui, tab);
+        if let Some(path) = action.open {
+            win::open(&path);
+        }
+        if let Some(path) = action.show {
+            win::show_in_folder(&path);
+        }
+        if action.remove_selected {
+            tab.remove_selected();
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------ footer
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        let kind = self.current;
+        let accent = theme::accent(kind);
+        let tab = &self.tabs[tab_index(kind)];
+        let running = tab.is_running();
+        let batch: Option<Arc<Shared>> = tab.batch.clone();
+        ui.add_space(6.0);
+        if let Some(batch) = &batch {
+            let progress = batch.progress() as f32;
+            let color = if batch.is_paused() { theme::CAUTION } else { accent };
+            theme::bar(ui, progress, color, 8.0);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let elapsed = batch.elapsed();
+                let seconds = elapsed.as_secs_f64().max(0.001);
+                let finished = batch.finished_count();
+                let done = batch.done.load(Ordering::Relaxed);
+                let failed = batch.failed.load(Ordering::Relaxed);
+                let skipped = batch.skipped.load(Ordering::Relaxed);
+                let before = batch.input_bytes_done.load(Ordering::Relaxed);
+                let after = batch.output_bytes_done.load(Ordering::Relaxed);
+                let mb = batch.input_bytes_finished.load(Ordering::Relaxed) as f64 / 1_048_576.0;
+                let mut parts = vec![format!("{:.0}%", progress * 100.0), format!("{finished} of {}", batch.total())];
+                if failed > 0 {
+                    parts.push(format!("{failed} failed"));
+                }
+                if skipped > 0 {
+                    parts.push(format!("{skipped} skipped"));
+                }
+                parts.push(format!("{:.1} files/s", finished as f64 / seconds));
+                parts.push(format!("{:.1} MB/s", mb / seconds));
+                if done > 0 && before > 0 {
+                    let saved = (1.0 - after as f64 / before as f64) * 100.0;
+                    parts.push(format!("{} → {} ({}{saved:.0}%)", human_bytes(before), human_bytes(after), if saved >= 0.0 { "−" } else { "+" }).replace("−-", "+"));
+                }
+                parts.push(human_duration(elapsed));
+                if running && progress > 0.02 && progress < 1.0 {
+                    let left = elapsed.as_secs_f64() * (1.0 - progress as f64) / progress as f64;
+                    parts.push(format!("about {} left", human_duration(Duration::from_secs_f64(left))));
+                }
+                if batch.is_paused() {
+                    parts.push("paused".into());
+                }
+                ui.label(RichText::new(parts.join("  ·  ")).color(theme::QUIET));
+            });
+        } else {
+            ui.add_space(14.0);
+        }
+        ui.add_space(4.0);
+        let tab = &self.tabs[tab_index(kind)];
+        let count = tab.files.len();
+        let adding = tab.is_adding();
+        let failed = tab.batch.as_ref().map_or(0, |b| b.failed.load(Ordering::Relaxed) + b.canceled_files.load(Ordering::Relaxed));
+        let destination = self.settings.destination(kind).clone();
+        let mut stop = false;
+        let mut toggle_pause = false;
+        let mut convert = false;
+        let mut retry = false;
+        let mut open_folder = false;
+        ui.horizontal(|ui| {
+            let beside = destination.layout == cf_core::plan::Layout::BesideOriginal;
+            let where_to = if beside { "next to the originals".to_string() } else { destination.folder.display().to_string() };
+            ui.label(RichText::new(format!("Saving to {where_to}")).color(theme::FAINT).size(theme::SMALL));
+            if !beside && ui.small_button("Open").clicked() {
+                open_folder = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if running {
+                    if ui.add(egui::Button::new(RichText::new("Stop").font(theme::semibold(14.0))).min_size(Vec2::new(90.0, 38.0))).clicked() {
+                        stop = true;
+                    }
+                    let paused = batch.as_ref().is_some_and(|b| b.is_paused());
+                    if ui.add(egui::Button::new(if paused { "Resume" } else { "Pause" }).min_size(Vec2::new(90.0, 38.0))).clicked() {
+                        toggle_pause = true;
+                    }
+                } else {
+                    let text = if count == 0 { "Convert".to_string() } else { format!("Convert {count} {}", kind.noun(count)) };
+                    if theme::primary_button(ui, &text, accent, count > 0 && !adding).clicked() {
+                        convert = true;
+                    }
+                    if failed > 0 && ui.add(egui::Button::new(format!("Retry {failed}")).min_size(Vec2::new(90.0, 38.0))).clicked() {
+                        retry = true;
+                    }
+                }
+            });
+        });
+        if open_folder {
+            let _ = std::fs::create_dir_all(&destination.folder);
+            win::open(&destination.folder);
+        }
+        if stop {
+            self.tabs[tab_index(kind)].cancel();
+        }
+        if toggle_pause && let Some(batch) = &batch {
+            batch.set_paused(!batch.is_paused());
+        }
+        if convert {
+            self.start(false);
+        }
+        if retry {
+            self.start(true);
+        }
+        ui.add_space(6.0);
+    }
+
+    // ----------------------------------------------------------------------------------------------------- dialogs
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        match &self.dialog {
+            Dialog::None => {}
+            Dialog::Settings => {
+                let s = &mut self.settings;
+                egui::Modal::new(egui::Id::new("modal-settings")).show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.heading("Settings");
+                    ui.add_space(6.0);
+                    egui::Grid::new("settings-grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+                        ui.label(RichText::new("Threads").color(theme::QUIET));
+                        let cpus = cf_core::logical_cpus() as u32;
+                        let mut t = s.threads;
+                        ui.add(egui::Slider::new(&mut t, 0..=cpus.max(1) * 2).custom_formatter(move |v, _| if v == 0.0 { format!("All {cpus}") } else { format!("{v:.0}") }))
+                            .on_hover_text("Images and audio convert this many files at once. Video decides by itself (Video, Advanced).");
+                        s.threads = t;
+                        ui.end_row();
+                        ui.label(RichText::new("Priority").color(theme::QUIET));
+                        ui.horizontal(|ui| {
+                            for p in [win::Priority::Low, win::Priority::BelowNormal, win::Priority::Normal] {
+                                ui.selectable_value(&mut s.priority, p, p.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        theme::hint(ui, "Below normal keeps the PC responsive while every core works.");
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut s.keep_dates, "Converted files keep the originals' dates");
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut s.stay_awake, "Keep the PC awake while converting");
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut s.check_updates, "Check for updates when starting");
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Check for updates now").clicked() {
+                            let updater = Arc::clone(&self.updater);
+                            std::thread::spawn(move || updater.check());
+                            self.toast = Some(("Checking for updates…".into(), Instant::now()));
+                        }
+                        if ui.button("Open the log").clicked() {
+                            win::open(&cf_core::data_dir().join("ConvertForm.log"));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::About => {
+                egui::Modal::new(egui::Id::new("modal-about")).show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.horizontal(|ui| {
+                        if let Some(logo) = &self.logo {
+                            ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(40.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("{PRODUCT_NAME} {VERSION}")).font(theme::semibold(18.0)));
+                            theme::hint(ui, "Images, audio and video converted in batches, every core busy.");
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.label(format!("FFmpeg {} with x264, x265, SVT-AV1, libvpx, dav1d, Opus, LAME, Vorbis.", cf_native::av::version()));
+                    ui.label("libjpeg-turbo, libwebp, libheif, libde265, libavif, libjxl.");
+                    ui.label("Free software under the GNU GPL 3.0 or later.");
+                    ui.hyperlink_to("Source code and releases on GitHub", "https://github.com/rockenrooster/ConvertForm");
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::Update => {
+                let result = self.updater.last_result();
+                let downloading = self.updater.is_downloading();
+                let progress = self.updater.download_progress();
+                egui::Modal::new(egui::Id::new("modal-update")).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    match result.as_deref() {
+                        Some(r) if r.can_download => {
+                            ui.heading(format!("{PRODUCT_NAME} {} is ready", r.latest_version_text));
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for notes in &r.notes {
+                                    ui.label(RichText::new(format!("{}", notes.version)).font(theme::semibold(14.0)));
+                                    for item in &notes.items {
+                                        ui.label(format!("•  {item}"));
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                                if r.notes.is_empty() {
+                                    theme::hint(ui, "The release notes could not be read; the update itself is verified.");
+                                }
+                            });
+                            ui.add_space(8.0);
+                            if downloading || self.installing {
+                                theme::bar(ui, (progress / 100.0) as f32, theme::GOOD, 8.0);
+                                theme::hint(ui, "Downloading and checking the signed installer…");
+                            } else {
+                                ui.horizontal(|ui| {
+                                    let busy = self.tabs.iter().any(Tab::is_running);
+                                    let install = ui.add_enabled(!busy, egui::Button::new(RichText::new("Install and restart").font(theme::semibold(14.0))));
+                                    if busy {
+                                        theme::hint(ui, "Available when the conversions finish.");
+                                    }
+                                    if install.clicked() {
+                                        self.installing = true;
+                                        let updater = Arc::clone(&self.updater);
+                                        let ctx = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let outcome = updater.download_latest().and_then(|path| updater.install_downloaded_update(&path));
+                                            match outcome {
+                                                Ok(()) => {
+                                                    cf_core::log::write("update: installer started");
+                                                    std::process::exit(0);
+                                                }
+                                                Err(e) => {
+                                                    cf_core::log::write(&format!("update failed: {}", e.message));
+                                                    win::message_box(PRODUCT_NAME, &format!("The update could not be installed:\n\n{}", e.message));
+                                                    ctx.request_repaint();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    if ui.button("Later").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            }
+                        }
+                        other => {
+                            ui.heading("Updates");
+                            ui.label(other.map_or("Not checked yet.".to_string(), |r: &UpdateCheckResult| r.message.clone()));
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        }
+                    }
+                });
+            }
+            Dialog::CloseWhileRunning => {
+                egui::Modal::new(egui::Id::new("modal-close")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading("Stop converting?");
+                    ui.label("Files in progress are not saved; finished ones stay.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Stop and close").clicked() {
+                            for tab in &self.tabs {
+                                tab.cancel();
+                            }
+                            self.close_confirmed = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            close = true;
+                        }
+                        if ui.button("Keep converting").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            }
+            Dialog::Message(title, text) => {
+                let (title, text) = (title.clone(), text.clone());
+                egui::Modal::new(egui::Id::new("modal-message")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.heading(title);
+                    ui.label(text);
+                    ui.add_space(8.0);
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
+                });
+            }
+        }
+        if close {
+            self.dialog = Dialog::None;
+        }
+    }
+
+    fn taskbar(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(taskbar) = self.taskbar.as_mut() else { return };
+        let Ok(handle) = frame.window_handle() else { return };
+        let RawWindowHandle::Win32(w) = handle.as_raw() else { return };
+        let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        let running: Vec<&Arc<Shared>> = self.tabs.iter().filter(|t| t.is_running()).filter_map(|t| t.batch.as_ref()).collect();
+        let progress = if running.is_empty() {
+            win::Progress::None
+        } else {
+            let p = running.iter().map(|b| b.progress()).sum::<f64>() / running.len() as f64;
+            let k = (p * 1000.0) as u64;
+            if running.iter().any(|b| b.is_paused()) { win::Progress::Paused(k) } else { win::Progress::Normal(k) }
+        };
+        taskbar.show(hwnd, progress);
+    }
+
+    fn save_settings_if_changed(&mut self) {
+        if self.settings != self.saved_settings && self.last_save.elapsed() > Duration::from_millis(800) {
+            if self.settings.save().is_ok() {
+                self.saved_settings = self.settings.clone();
+            }
+            self.last_save = Instant::now();
+        }
+    }
+}
+
+fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: egui::Stroke) {
+    let r = rect.shrink(1.0);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    for pair in corners.windows(2) {
+        painter.extend(egui::Shape::dashed_line(&[pair[0], pair[1]], stroke, 10.0, 7.0));
+    }
+}
+
+impl eframe::App for App {
+    /// Everything that is not drawing; eframe calls it also while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Dropped files.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        if !dropped.is_empty() {
+            self.add_paths(dropped);
+        }
+        for tab in &mut self.tabs {
+            let added = tab.poll();
+            if added > 0 {
+                let kind = tab.kind;
+                self.toast = Some((format!("Added {added} {} to {}", kind.noun(added), kind.label()), Instant::now()));
+            }
+        }
+        self.settings.tab = self.current;
+
+        // One update check a start, after the window is up (never in a development instance).
+        if !self.update_checked && self.started.elapsed() > Duration::from_secs(3) {
+            self.update_checked = true;
+            if self.settings.check_updates && cf_core::dev_instance().is_none() {
+                let updater = Arc::clone(&self.updater);
+                std::thread::spawn(move || updater.check());
+            }
+        }
+
+        // Closing during a batch asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && self.any_running() && !self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Dialog::CloseWhileRunning;
+        }
+        self.taskbar(frame);
+        self.save_settings_if_changed();
+        if self.any_running() || self.tabs.iter().any(Tab::is_adding) || self.updater.is_downloading() || self.installing {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        } else if !video_gpus_known() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // Delete removes the selected rows; Ctrl+A selects every row.
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && matches!(self.dialog, Dialog::None) && !ctx.egui_wants_keyboard_input() {
+            self.tab_mut().remove_selected();
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) && !ctx.egui_wants_keyboard_input() {
+            let tab = self.tab_mut();
+            tab.selected = tab.visible().into_iter().collect();
+        }
+
+        egui::Panel::top("header").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("footer").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 4))).show(ui, |ui| self.footer(ui));
+        egui::Panel::right("settings")
+            .resizable(true)
+            .default_size(380.0)
+            .size_range(320.0..=560.0)
+            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(16, 10)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("settings-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    let running = self.tab().is_running();
+                    ui.add_enabled_ui(!running, |ui| {
+                        panels::column(ui, self.current, &mut self.settings);
+                    });
+                    if running {
+                        theme::hint(ui, "Settings apply to the next batch.");
+                    }
+                });
+            });
+        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 8))).show(ui, |ui| {
+            if self.tab().files.is_empty() && !self.tab().is_adding() {
+                self.empty_state(ui);
+            } else {
+                self.list_area(ui);
+            }
+        });
+
+        // A toast for a few seconds.
+        if let Some((text, at)) = &self.toast {
+            if at.elapsed() < Duration::from_secs(3) {
+                egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -96.0)).show(&ctx, |ui| {
+                    egui::Frame::new().fill(theme::RAISED).stroke(egui::Stroke::new(1.0, theme::HAIRLINE_HOVER)).corner_radius(18).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
+                        ui.label(RichText::new(text).color(theme::TEXT));
+                    });
+                });
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else {
+                self.toast = None;
+            }
+        }
+        // Files being dragged over the window.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) && !self.tab().files.is_empty() {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            painter.rect_filled(rect, 0, Color32::from_black_alpha(140));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop to add", theme::semibold(26.0), Color32::WHITE);
+        }
+        self.dialogs(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for tab in &self.tabs {
+            tab.cancel();
+        }
+        let _ = self.settings.save();
+    }
+}
+
+fn video_gpus_known() -> bool {
+    cf_core::video::gpu_detection_done()
+}

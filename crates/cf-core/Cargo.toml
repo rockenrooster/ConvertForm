@@ -1,0 +1,22 @@
+[package]
+name = "cf-core"
+version = "0.0.0"
+description = "ConvertForm's engine: inputs, output planning, the image, audio and video converters, settings and updates."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[dependencies]
+cf-native.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true
+fast_image_resize = { version = "6.2", default-features = false, features = ["rayon"] }
+png = "0.18"
+gif = "0.14"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw"] }
+# zlib-rs makes png's (and tiff's) deflate as fast as zlib-ng: flate2 uses it once any crate asks for it.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "ico", "tga", "pnm", "qoi"] }
+rayon = "1.12"

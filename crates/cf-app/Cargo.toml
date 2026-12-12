@@ -1,0 +1,27 @@
+[package]
+name = "cf-app"
+version = "0.0.0"
+description = "ConvertForm: images, audio and video converted in batches, every core busy."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "ConvertForm"
+path = "src/main.rs"
+
+[dependencies]
+cf-core.workspace = true
+cf-native.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
+egui_extras = { version = "0.38", default-features = false }
+raw-window-handle = "0.6"
+rfd = "0.18"
+png = "0.18"
+
+[build-dependencies]
+embed-resource = "3"
