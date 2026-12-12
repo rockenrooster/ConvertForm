@@ -567,6 +567,17 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 o.parallel = parallel as u32;
             }
             ui.end_row();
+            if o.accel == Accel::Cpu && matches!(o.codec, VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av1) {
+                label(ui, "Encoder options");
+                let hint = match o.codec {
+                    VideoCodec::H264 => "x264, e.g. aq-mode=3",
+                    VideoCodec::H265 => "x265, e.g. rect=0:rskip=2",
+                    _ => "SVT-AV1, e.g. enable-qm=1",
+                };
+                ui.add(egui::TextEdit::singleline(&mut o.encoder_params).hint_text(hint).desired_width(200.0))
+                    .on_hover_text("The encoder's own key=value settings, separated by colons, added to ConvertForm's.");
+                ui.end_row();
+            }
             label(ui, "ffmpeg options");
             ui.add(egui::TextEdit::singleline(&mut o.extra_args).hint_text("e.g. -tune film").desired_width(200.0));
             ui.end_row();

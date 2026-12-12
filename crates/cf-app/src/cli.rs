@@ -54,6 +54,7 @@ Video:
   --container mp4|mkv|webm|mov      --crf <q>     --speed <0-6>    --max <W>x<H>
   --ten-bit | --eight-bit           (10-bit: H.265, AV1, VP9; no banding, keeps HDR)
   --video-audio auto|copy|aac|opus|ac3|mp3|flac   --video-audio-bitrate <kbps>
+  --encoder-params <k=v:k=v>        added to x264-params, x265-params or svtav1-params (processor encoders)
   --jobs <n>              simultaneous encodes (default: from the cores)
 ";
 
@@ -319,6 +320,7 @@ fn convert(args: &[String]) -> Result<i32, String> {
                 };
             }
             "--video-audio-bitrate" => settings.video.options.audio_bitrate = number(value(args, &mut i, arg)?, arg)?,
+            "--encoder-params" => settings.video.options.encoder_params = value(args, &mut i, arg)?.to_string(),
             "--ten-bit" => settings.video.options.ten_bit = true,
             "--eight-bit" => settings.video.options.ten_bit = false,
             flag if flag.starts_with("--") => return Err(format!("Unknown option {flag} (see ConvertForm.exe --help)")),

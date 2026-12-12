@@ -68,6 +68,23 @@ ConvertForm is built for big batches:
 - Videos run several encodes at once, sized to the processor and the video, because one encode rarely keeps every
   core busy.
 
+Measured against the programs it replaces, on the same PC (Ryzen 9 5950X) with the same inputs and settings, and
+with the output quality checked as well ([every case, the method and the caveats](docs/BENCHMARKS.md)):
+
+| Batch | The original | ConvertForm |
+|---|---:|---:|
+| 120 24-MP JPEGs to 1080p JPEG | Resizer3 2.98 s | **2.17 s** (1.37x) |
+| 120 24-MP JPEGs to PNG at 50% | Resizer3 12.35 s | **5.69 s** (2.17x) |
+| 24 HEIC photos to JPEG | Resizer3 cannot | **1.89 s** |
+| 400 short WAVs to MP3 | AudioConverter 11.52 s | **2.12 s** (5.44x) |
+| 40 songs to Opus | AudioConverter 4.20 s | **3.91 s** (1.08x) |
+| 6 clips to H.265 10-bit (HandBrake's H.265 MKV 1080p30) | HandBrake 154.7 s | **109.2 s** (1.42x) |
+| 6 clips to AV1 (HandBrake's AV1 MKV 2160p60 4K) | HandBrake 154.8 s | **119.9 s** (1.29x) |
+
+The pictures and videos it writes score as well as the originals' or better (SSIM and PSNR against the source), and
+its audio decodes to the same samples or the same SNR. Not faster yet: FLAC output (0.84x: FFmpeg's FLAC encoder
+built with MSVC), and MP3, AAC and WAV, where the same encoder or the disk does all the work in both (the same time).
+
 ## Install
 
 Download `ConvertForm-Setup.exe` from the [latest release](https://github.com/rockenrooster/ConvertForm/releases/latest)

@@ -103,19 +103,23 @@ def handbrake_batch(preset, folder):
 
 
 def video_cases():
-    """HandBrake's presets as they are (HandBrakeCLI --preset-export), and ConvertForm set the same way."""
+    """HandBrake's presets as they are (HandBrakeCLI --preset-export), and ConvertForm set the same way, with the same
+    extra encoder options (VideoOptionExtra) and quality."""
     v = CONFIG["video"]
     hb = lambda preset: [sys.executable, os.path.abspath(__file__), "--handbrake-batch", preset, v, "{out}"]
+    x265_extra = "strong-intra-smoothing=0:rect=0:aq-mode=1:rd=4:psy-rd=0.75:psy-rdoq=4.0:rdoq-level=1:rskip=2"
+    av1_extra = "enable-variance-boost=1:enable-qm=1:ac-bias=1:tf-strength=1:qp-scale-compress-strength=1:sharpness=1:keyint=10s"
     return [
-        # x264 fast, RF 22, up to 1080p30, AAC 160 stereo, MP4.
+        # x264 fast, RF 22, level 4.0 (its bitrate cap), up to 1080p30, AAC 160 stereo, MP4.
         ("6 clips, Fast 1080p30 (H.264, HandBrake's default)", hb("Fast 1080p30"), cf([v], "--out", "{out}", "--preset", "fast1080")),
-        # x265 10-bit slow, RF 22, up to 1080p30, AAC 160 stereo, MKV.
+        # x265 10-bit slow with HandBrake's options, RF 22, up to 1080p30, AAC 160 stereo, MKV.
         ("6 clips, H.265 MKV 1080p30 (10-bit, slow)", hb("H.265 MKV 1080p30"),
-         cf([v], "--out", "{out}", "--preset", "fast1080", "--codec", "h265", "--speed", "4", "--ten-bit", "--container", "mkv")),
-        # SVT-AV1 10-bit preset 4, CRF 35, up to 2160p60, Opus 160 stereo, MKV.
+         cf([v], "--out", "{out}", "--preset", "fast1080", "--codec", "h265", "--speed", "4", "--crf", "22", "--ten-bit", "--container", "mkv",
+            "--encoder-params", x265_extra)),
+        # SVT-AV1 10-bit preset 4 with HandBrake's options, CRF 35, up to 2160p60, Opus 160 stereo, MKV.
         ("6 clips, AV1 MKV 2160p60 4K (10-bit, preset 4)", hb("AV1 MKV 2160p60 4K"),
          cf([v], "--out", "{out}", "--preset", "fast1080", "--codec", "av1", "--crf", "35", "--speed", "5", "--ten-bit", "--container", "mkv",
-            "--max", "3840x2160", "--video-audio", "opus", "--video-audio-bitrate", "160")),
+            "--max", "3840x2160", "--video-audio", "opus", "--video-audio-bitrate", "160", "--encoder-params", av1_extra)),
     ]
 
 
@@ -135,6 +139,8 @@ def main():
     parser.add_argument("--case", help="only cases whose name contains this")
     parser.add_argument("--out", default=str(SCRATCH / "bench-results.json"))
     parser.add_argument("--quality", action="store_true", help="score both programs' outputs against the sources")
+    parser.add_argument("--settle", type=float, default=0.0,
+                        help="seconds to wait before each run, so the system has written out the previous run's files")
     args = parser.parse_args()
     groups = args.only or ["images", "audio", "video"]
     cases = []
@@ -154,6 +160,9 @@ def main():
             for who, cmd in (("original", original_cmd), ("convertform", ours_cmd)):
                 out_dir = OUT / who
                 command = [str(part).replace("{out}", str(out_dir)) for part in cmd]
+                if args.settle > 0:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    time.sleep(args.settle)
                 seconds, count, size, proc = run(command, out_dir)
                 times[who].append(seconds)
                 sizes[who] = (count, size)

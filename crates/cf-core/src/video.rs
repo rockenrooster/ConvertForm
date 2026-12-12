@@ -329,6 +329,12 @@ pub struct VideoOptions {
     pub hw_decode: bool,
     /// Simultaneous encodes; 0 = decided from the cores and the video size.
     pub parallel: u32,
+    /// The encoder's own parameters, "key=value:key=value", added to ConvertForm's (advanced): x264-params,
+    /// x265-params or svtav1-params, for the processor encoders.
+    pub encoder_params: String,
+    /// H.264 level ("4.0", "4.1", ...; empty: none). A level also caps the bitrate at its limit (HandBrake's figures),
+    /// as players rated for that level need.
+    pub h264_level: String,
     /// Extra ffmpeg options added before the output (advanced).
     pub extra_args: String,
     pub priority: Priority,
@@ -413,6 +419,8 @@ impl Preset {
             metadata: true,
             hw_decode: true,
             parallel: 0,
+            h264_level: String::new(),
+            encoder_params: String::new(),
             extra_args: String::new(),
             priority: Priority::BelowNormal,
         };
@@ -422,6 +430,8 @@ impl Preset {
             Preset::Smallest => VideoOptions { codec: VideoCodec::Av1, quality: 32.0, audio_codec: AudioCodecChoice::Auto, ..base },
             Preset::GpuFast => VideoOptions { accel: best_gpu().unwrap_or(Accel::Cpu), quality: 25.0, ..base },
             Preset::Fast1080 => VideoOptions {
+                // HandBrake's Fast 1080p30 is H.264 level 4.0, which caps the peak bitrate.
+                h264_level: "4.0".into(),
                 codec: VideoCodec::H264,
                 quality: 22.0,
                 speed: 2,
@@ -578,6 +588,20 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
+/// The peak bitrate and buffer, in kbps, of an H.264 level (HandBrake's figures, from the standard's Main profile).
+fn h264_level_limits(level: &str) -> Option<(u32, u32)> {
+    Some(match level {
+        "3.0" => (10_000, 10_000),
+        "3.1" => (14_000, 14_000),
+        "3.2" => (20_000, 20_000),
+        "4.0" => (20_000, 25_000),
+        "4.1" | "4.2" => (50_000, 62_500),
+        "5.0" => (135_000, 135_000),
+        "5.1" | "5.2" => (240_000, 240_000),
+        _ => return None,
+    })
+}
+
 fn speed_name(codec: VideoCodec, accel: Accel, speed: u8) -> String {
     let s = speed.min(6) as usize;
     match (accel, codec) {
@@ -697,6 +721,7 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             let q = options.quality;
             let bitrate = format!("{}k", options.bitrate_kbps.max(100));
             let by_bitrate = options.rate_control == RateControl::Bitrate;
+            let extra_params = options.encoder_params.trim().trim_matches(':');
             match (options.accel, codec) {
                 (Accel::Cpu, VideoCodec::H264) => {
                     push(&mut a, &["-preset:v", &speed, "-profile:v", "high", "-threads:v", &threads.to_string()]);
@@ -705,11 +730,21 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
                     } else {
                         push(&mut a, &["-crf", &format!("{q:.1}")]);
                     }
+                    if let Some((peak, buffer)) = h264_level_limits(options.h264_level.trim()) {
+                        push(&mut a, &["-level:v", options.h264_level.trim(), "-maxrate", &format!("{peak}k"), "-bufsize", &format!("{buffer}k")]);
+                    }
+                    if !extra_params.is_empty() {
+                        push(&mut a, &["-x264-params", extra_params]);
+                    }
                 }
                 (Accel::Cpu, VideoCodec::H265) => {
                     let mut params = format!("pools={threads}:log-level=error");
                     if !by_bitrate {
                         params.push_str(&format!(":crf={q:.1}"));
+                    }
+                    if !extra_params.is_empty() {
+                        params.push(':');
+                        params.push_str(extra_params);
                     }
                     push(&mut a, &["-preset:v", &speed, "-x265-params", &params]);
                     if by_bitrate {
@@ -720,7 +755,13 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
                     }
                 }
                 (Accel::Cpu, VideoCodec::Av1) => {
-                    push(&mut a, &["-preset:v", &speed, "-svtav1-params", &format!("lp={threads}:tune=0")]);
+                    // The encoder's own tune (PSNR), as HandBrake uses it; extra parameters after ConvertForm's.
+                    let mut params = format!("lp={threads}");
+                    if !extra_params.is_empty() {
+                        params.push(':');
+                        params.push_str(extra_params);
+                    }
+                    push(&mut a, &["-preset:v", &speed, "-svtav1-params", &params]);
                     if by_bitrate {
                         push(&mut a, &["-b:v", &bitrate]);
                     } else {
@@ -1140,6 +1181,7 @@ mod tests {
         assert!(args.contains("scale=1920:800"), "{args}");
         assert!(args.contains("fps=30"), "{args}");
         assert!(args.contains("-c:v:0 libx264") && args.contains("-crf 22.0") && args.contains("-preset:v fast"), "{args}");
+        assert!(args.contains("-level:v 4.0 -maxrate 20000k -bufsize 25000k"), "level 4.0 caps the bitrate as HandBrake does: {args}");
         assert!(args.contains("format=yuv420p,") || args.ends_with("format=yuv420p") || args.contains("format=yuv420p "), "{args}");
         assert!(args.contains("-c:a:0 aac") && !args.contains("-map 0:2"), "first track only, AAC: {args}");
     }

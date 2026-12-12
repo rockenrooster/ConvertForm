@@ -38,6 +38,8 @@ pub fn data_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let name = match dev_instance() {
         Some(dev) => format!("{PRODUCT_ID}-dev-{dev}"),
+        // Unit tests (and the live update test) keep away from a real installation's folder.
+        None if cfg!(test) => format!("{PRODUCT_ID}-dev-tests"),
         None => PRODUCT_ID.to_string(),
     };
     let dir = base.join(name);

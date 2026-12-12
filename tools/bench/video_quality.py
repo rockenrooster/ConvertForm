@@ -19,8 +19,10 @@ VIDEO = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi"}
 
 def measure(exe, output, source):
     env = dict(os.environ, CONVERTFORM_FFMPEG="1")
-    graph = ("[0:v]format=yuv420p,setpts=PTS-STARTPTS,split=2[o1][o2];"
-             "[1:v]format=yuv420p,setpts=PTS-STARTPTS[s];[s][o1]scale2ref=flags=bicubic[s1][o1b];[s1]split=2[sa][sb];"
+    # Frames paired by their index, not their timestamps: MKV keeps milliseconds, so a 30 fps output's times drift
+    # against its source's and frames would be paired with their neighbours.
+    graph = ("[0:v]format=yuv420p,settb=1/30,setpts=N,split=2[o1][o2];"
+             "[1:v]format=yuv420p,settb=1/30,setpts=N[s];[s][o1]scale2ref=flags=bicubic[s1][o1b];[s1]split=2[sa][sb];"
              "[o1b][sa]ssim[x];[o2][sb]psnr[y]")
     run = subprocess.run([exe, "-hide_banner", "-nostats", "-i", str(output), "-i", str(source), "-filter_complex", graph,
                           "-map", "[x]", "-f", "null", "-", "-map", "[y]", "-f", "null", "-"],
