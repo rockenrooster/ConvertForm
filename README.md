@@ -1,0 +1,116 @@
+<p align="center">
+  <img src="crates/cf-app/assets/icon.png" width="104" alt="ConvertForm">
+</p>
+
+<h1 align="center">ConvertForm</h1>
+
+<p align="center">
+  <b>Images, audio and video, converted in batches. Every core busy.</b><br>
+  One small Windows program with nothing else to install: drop files or folders, pick a preset, press Convert.
+</p>
+
+<p align="center">
+  <a href="https://github.com/rockenrooster/ConvertForm/releases/latest"><img alt="Download the latest release" src="https://img.shields.io/github/v/release/rockenrooster/ConvertForm?label=download&color=5c7cff"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-2dd4bf">
+  <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-a86cff"></a>
+</p>
+
+ConvertForm does the work of three tools in one window: a batch image converter and resizer (it replaces
+[Resizer3](https://github.com/rockenrooster/Resizer3)), a batch audio converter (it replaces
+[AudioConverter](https://github.com/rockenrooster/AudioConverter)) and a video converter in the spirit of VidCoder and
+HandBrake. It is written in Rust, with FFmpeg 8, x264, x265, SVT-AV1, libjpeg-turbo, libwebp, libheif, libavif and
+libjxl compiled into the one executable.
+
+## What it does
+
+**Images** — JPEG, PNG, WebP, HEIC/HEIF, AVIF, JPEG XL, TIFF, GIF, BMP, ICO, TGA, QOI and PNM in; JPEG, WebP,
+JPEG XL, PNG, TIFF, BMP, GIF and multi-size ICO out.
+- Resize by percentage, to fit a box (4K, 1440p, 1080p, 720p or your own), by the longest side, width or height. Never
+  enlarges unless asked. Phone photos turned by EXIF are measured and saved upright.
+- EXIF, XMP, IPTC and color profiles are kept (or only the color profile, or nothing); the GPS location can be removed.
+- JPEGs become JPEG XL without any loss (about 20% smaller, the original rebuildable bit for bit).
+- Quick choices: *Web* (WebP, 4K), *Share* (JPEG, 2048 px), *Lossless* (PNG), *Archive* (JPEG XL), *Icons* (ICO).
+
+**Audio** — anything FFmpeg reads, and the sound of video files, to MP3, AAC, Opus, Vorbis, FLAC, ALAC, WAV, AIFF or
+WMA.
+- Tags and cover art come along. A file already in the target format (and not above the bitrate asked for) is copied,
+  not re-encoded: no generation loss.
+- Sample rate, channels, bit depth; loudness evened out to -14, -16 or -23 LUFS (EBU R128, measured first, true
+  peak kept under -1 dBTP).
+- Quick choices: *MP3 V0*, *MP3 320*, *AAC 256*, *Opus 160*, *FLAC*, *Podcast*.
+
+**Video** — VidCoder-style presets, then every setting under them.
+- H.264, H.265 (10-bit keeps HDR), AV1 (SVT-AV1) and VP9 on the processor, or the graphics card's encoder (NVIDIA
+  NVENC, AMD AMF, Intel Quick Sync), found by testing them on your PC.
+- Constant quality or bitrate (two passes on the processor), speed, resolution, frame rate, deinterlacing when the
+  video is interlaced, denoising, automatic black-bar removal.
+- Every audio track (copied when the container takes it, else AAC or Opus), subtitles (text converted for MP4),
+  chapters and metadata kept. MP4, MKV, WebM and MOV.
+- Presets: *Balanced* (H.265), *Compatible* (H.264), *Smallest* (AV1), *Fastest* (graphics card), *Fast 1080p*
+  (HandBrake's default), *Web* (VP9), *Remux* (no re-encoding).
+
+**Every batch**
+- Uses every core: images and audio one file per thread; video several encodes at once, sized to the processor and
+  the video. The window stays quick (workers run below normal priority); the PC does not sleep mid-batch.
+- Never writes over an original (even through a mapped drive, `subst` or a junction). Outputs are written under a
+  temporary name and renamed only when complete, so a stop or a crash never leaves half a file.
+- Keeps dropped folders' layout (or the full path, or one folder, or next to the originals); existing outputs are
+  replaced, skipped (re-running a big batch resumes it) or kept beside new numbered names.
+- Pause, stop, retry the failed files; outputs keep the originals' dates.
+
+## Speed
+
+Measured on the same PC (AMD Ryzen 9 5950X, 16 cores / 32 threads) with the same inputs and settings, each tool
+running its whole batch; method, every case and the raw numbers are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+BENCHMARK_TABLE
+
+## Install
+
+Download `ConvertForm-Setup.exe` from the [latest release](https://github.com/rockenrooster/ConvertForm/releases/latest)
+and run it. It installs for your user only (no administrator rights) and can add ConvertForm to the *Send to* menu.
+Or download `ConvertForm.exe` and run it from anywhere: it is the whole program.
+
+> Windows may say "Windows protected your PC", because the installer is not signed with a paid certificate.
+> Click **More info**, then **Run anyway**.
+
+On first start ConvertForm takes over Resizer3's and AudioConverter's saved choices (output folders, formats,
+quality) if they are on the PC.
+
+## Updates
+
+ConvertForm checks GitHub for a newer release when it starts (Settings can turn this off) and offers it with its
+notes. An update is installed only when its manifest carries a valid signature from this project's key, compiled into
+the app, and the downloaded installer's size and SHA-256 match it. The check sends nothing about you or your PC: one
+request to `api.github.com` with the user agent `ConvertForm/<version>`.
+
+## Command line
+
+The same engine without the window, for scripts:
+
+```powershell
+ConvertForm.exe convert D:\Photos --out D:\Web --image-format webp --quality 85 --fit 3840x2160
+ConvertForm.exe convert D:\Music --out D:\Phone --audio-format opus --bitrate 128
+ConvertForm.exe convert D:\Videos --out D:\Small --preset smallest --jobs 2
+ConvertForm.exe convert --help
+```
+
+## Building from source
+
+Requirements: Windows 10 or 11 x64, Visual Studio 2022 or later with the C++ tools, Rust (the version in
+`rust-toolchain.toml`), [vcpkg](https://github.com/microsoft/vcpkg) (`VCPKG_ROOT`), PowerShell 7, and
+[Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
+
+```powershell
+.\build.ps1 -Deps      # first time: builds FFmpeg and the codecs with vcpkg (about 30 minutes), then the app
+.\build.ps1            # the app, its self-check, the installer
+cargo test --workspace
+```
+
+The native libraries are pinned in `vcpkg.json` with overlay ports in `vcpkg/ports`; `THIRD-PARTY-NOTICES.md` lists
+them with their licenses.
+
+## License
+
+ConvertForm is free software: GPL-3.0-or-later (`LICENSE`). It links x264 and x265 (GPL), FFmpeg built with
+`--enable-gpl`, and the other libraries listed in `THIRD-PARTY-NOTICES.md`.

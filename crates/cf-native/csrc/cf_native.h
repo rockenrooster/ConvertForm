@@ -60,6 +60,11 @@ typedef struct CfWebpOptions {
 int cf_webp_encode(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t channels, const CfWebpOptions *options,
                    const CfMeta *meta, uint8_t **out, size_t *out_size, char *err, size_t errlen);
 
+/* WebP from YUV 4:2:0 planes already in WebP's range (BT.601, Y 16-235): no RGB in between. Lossy only. */
+int cf_webp_encode_yuv420(const uint8_t *y, const uint8_t *u, const uint8_t *v, uint32_t width, uint32_t height, uint32_t y_stride,
+                          uint32_t uv_stride, const CfWebpOptions *options, const CfMeta *meta, uint8_t **out, size_t *out_size, char *err,
+                          size_t errlen);
+
 /* HEIF / HEIC (libheif + libde265). Orientation (irot/imir) is applied by the decoder. */
 int cf_heif_decode(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen);
 int cf_heif_info(const uint8_t *data, size_t size, uint32_t *width, uint32_t *height);
@@ -113,6 +118,9 @@ int cf_audio_transcode(const CfAudioJob *job, CfProgressFn progress, void *ctx, 
 
 /* FFmpeg: integrated loudness (LUFS) and true peak (dBTP) of the first audio stream (EBU R128). */
 int cf_audio_measure(const char *input, int threads, CfProgressFn progress, void *ctx, double *lufs, double *true_peak, char *err, size_t errlen);
+
+/* Silences FFmpeg's log for in-process work (not for the worker program). */
+void cf_av_quiet(void);
 
 /* Encoders and muxers this build has (for capability checks). */
 int cf_av_has_encoder(const char *name);

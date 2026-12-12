@@ -25,6 +25,8 @@ enum Dialog {
     Update,
     CloseWhileRunning,
     Message(String, String),
+    /// Confirms choosing the FLAC level (Settings), then goes back to Settings.
+    FlacWarning,
 }
 
 pub struct App {
@@ -42,6 +44,11 @@ pub struct App {
     taskbar: Option<win::Taskbar>,
     logo: Option<egui::TextureHandle>,
     last_save: Instant,
+    /// A development aid (CONVERTFORM_SCREENSHOT=file.png): the window's own picture is saved once it has settled,
+    /// then the window closes.
+    screenshot: Option<(PathBuf, u32)>,
+    /// Dropped files and folders being read (one walk for every kind), and the tab that was showing.
+    scans: Vec<(std::thread::JoinHandle<Vec<cf_core::input::InputFile>>, Kind)>,
 }
 
 fn tab_index(kind: Kind) -> usize {
@@ -55,6 +62,8 @@ fn tab_index(kind: Kind) -> usize {
 impl App {
     pub fn new(cc: &eframe::CreationContext) -> App {
         theme::install(&cc.egui_ctx);
+        // A dark title bar to match.
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
         let settings = Settings::load();
         let _ = settings.save();
         cf_core::video::detect_gpus_in_background();
@@ -79,6 +88,8 @@ impl App {
             taskbar: win::Taskbar::new(),
             logo,
             last_save: Instant::now(),
+            screenshot: std::env::var_os("CONVERTFORM_SCREENSHOT").map(|p| (PathBuf::from(p), 0)),
+            scans: Vec::new(),
         }
     }
 
@@ -98,41 +109,60 @@ impl App {
         self.toast = Some((text.into(), Instant::now()));
     }
 
-    /// Files dropped on the window or picked: each goes to the tab of its kind; the current tab first.
+    /// Files and folders dropped on the window: read once in the background, then each file goes to the tab of its
+    /// kind (videos to the Audio tab when that is the one showing: their sound is wanted).
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        // Folders are scanned by the current tab; loose files are routed by kind.
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
-        let current = self.current;
-        let mut routed: [Vec<PathBuf>; 3] = Default::default();
-        for file in files {
-            match input::kind_of(&file) {
-                Some(kind) if self.tabs[tab_index(current)].accepts(kind) => routed[tab_index(current)].push(file),
-                Some(kind) => routed[tab_index(kind)].push(file),
-                None => {}
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = std::thread::spawn(move || input::collect(&paths, &|_| true, &cancel));
+        self.scans.push((handle, self.current));
+    }
+
+    fn poll_scans(&mut self) {
+        let mut i = 0;
+        while i < self.scans.len() {
+            if !self.scans[i].0.is_finished() {
+                i += 1;
+                continue;
             }
-        }
-        if !folders.is_empty() {
-            // A folder goes to every tab that finds something in it; the current tab scans first.
+            let (handle, showing) = self.scans.remove(i);
+            let Ok(files) = handle.join() else { continue };
+            let mut by_tab: [Vec<cf_core::input::InputFile>; 3] = Default::default();
+            for file in files {
+                let target = if showing == Kind::Audio && file.kind == Kind::Video { Kind::Audio } else { file.kind };
+                by_tab[tab_index(target)].push(file);
+            }
+            let mut said = Vec::new();
+            let mut first_with_files = None;
             for kind in Kind::ALL {
-                self.tabs[tab_index(kind)].add_paths(folders.clone());
-            }
-        }
-        let mut moved_to = None;
-        for kind in Kind::ALL {
-            let list = std::mem::take(&mut routed[tab_index(kind)]);
-            if !list.is_empty() {
-                if kind != current && routed[tab_index(current)].is_empty() && folders.is_empty() {
-                    moved_to = Some(kind);
+                let list = std::mem::take(&mut by_tab[tab_index(kind)]);
+                if list.is_empty() {
+                    continue;
                 }
-                self.tabs[tab_index(kind)].add_paths(list);
+                let added = self.tabs[tab_index(kind)].add_files(list);
+                if added > 0 {
+                    said.push(format!("{added} {}", kind.noun(added)));
+                    first_with_files.get_or_insert(kind);
+                }
+            }
+            // Nothing for the tab showing: show the tab that got the files.
+            if self.tab().files.is_empty()
+                && let Some(kind) = first_with_files
+            {
+                self.current = kind;
+            }
+            if said.is_empty() {
+                self.say("Nothing ConvertForm can convert was found there.");
+            } else {
+                self.say(format!("Added {}", said.join(", ")));
             }
         }
-        if let Some(kind) = moved_to.filter(|_| self.tabs[tab_index(current)].files.is_empty()) {
-            self.current = kind;
-        }
+    }
+
+    fn scanning(&self) -> bool {
+        !self.scans.is_empty() || self.tab().is_adding()
     }
 
     /// Files given on the command line or by "Open with".
@@ -141,12 +171,17 @@ impl App {
     }
 
     fn pick_files(&mut self) {
-        let filter: (&str, &[&str]) = match self.current {
-            Kind::Image => ("Images", input::IMAGE_EXTENSIONS),
-            Kind::Audio => ("Audio", input::AUDIO_EXTENSIONS),
-            Kind::Video => ("Video", input::VIDEO_EXTENSIONS),
+        let dialog = rfd::FileDialog::new();
+        let dialog = match self.current {
+            Kind::Image => dialog.add_filter("Images", input::IMAGE_EXTENSIONS),
+            // The Audio tab converts the sound of videos too.
+            Kind::Audio => {
+                let both: Vec<&str> = input::AUDIO_EXTENSIONS.iter().chain(input::VIDEO_EXTENSIONS).copied().collect();
+                dialog.add_filter("Audio and video", &both).add_filter("Audio", input::AUDIO_EXTENSIONS)
+            }
+            Kind::Video => dialog.add_filter("Video", input::VIDEO_EXTENSIONS),
         };
-        if let Some(files) = rfd::FileDialog::new().add_filter(filter.0, filter.1).add_filter("All files", &["*"]).pick_files() {
+        if let Some(files) = dialog.add_filter("All files", &["*"]).pick_files() {
             self.tabs[tab_index(self.current)].add_paths(files);
         }
     }
@@ -254,6 +289,7 @@ impl App {
 
     fn list_area(&mut self, ui: &mut egui::Ui) {
         let running = self.tab().is_running();
+        let adding = self.scanning();
         ui.horizontal(|ui| {
             if ui.button("Add files…").clicked() {
                 self.pick_files();
@@ -270,7 +306,7 @@ impl App {
             }
             ui.separator();
             list::filters(ui, tab);
-            if tab.is_adding() {
+            if adding {
                 ui.spinner();
                 ui.label(RichText::new("Reading folders…").color(theme::QUIET));
             }
@@ -403,11 +439,13 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
+        let mut flac_warning = false;
+        let mut flac_answer: Option<bool> = None;
         match &self.dialog {
             Dialog::None => {}
             Dialog::Settings => {
                 let s = &mut self.settings;
-                egui::Modal::new(egui::Id::new("modal-settings")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("modal-settings")).show(ctx, |ui| {
                     ui.set_width(440.0);
                     ui.heading("Settings");
                     ui.add_space(6.0);
@@ -438,6 +476,30 @@ impl App {
                         ui.label("");
                         ui.checkbox(&mut s.check_updates, "Check for updates when starting");
                         ui.end_row();
+                        ui.label(RichText::new("FLAC").color(theme::QUIET));
+                        let audio = &mut s.audio.options;
+                        let mut custom = audio.flac_custom_level;
+                        if ui.checkbox(&mut custom, "Choose the compression level").on_hover_text("Off: level 5, the standard every player handles.").changed() {
+                            if custom {
+                                flac_warning = true;
+                            } else {
+                                audio.flac_custom_level = false;
+                            }
+                        }
+                        ui.end_row();
+                        if audio.flac_custom_level {
+                            ui.label("");
+                            ui.add(egui::Slider::new(&mut audio.flac_level, 0..=12).text("level"));
+                            ui.end_row();
+                            ui.label("");
+                            let (text, color) = if audio.flac_level > cf_core::audio::DEFAULT_FLAC_LEVEL {
+                                ("Above 5, some car stereos and other hardware players cannot play the files.", theme::CAUTION)
+                            } else {
+                                ("The sound is the same at every level; higher levels only make smaller files, more slowly.", theme::QUIET)
+                            };
+                            ui.label(RichText::new(text).color(color).size(theme::SMALL));
+                            ui.end_row();
+                        }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -459,7 +521,7 @@ impl App {
                 });
             }
             Dialog::About => {
-                egui::Modal::new(egui::Id::new("modal-about")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("modal-about")).show(ctx, |ui| {
                     ui.set_width(440.0);
                     ui.horizontal(|ui| {
                         if let Some(logo) = &self.logo {
@@ -487,7 +549,7 @@ impl App {
                 let result = self.updater.last_result();
                 let downloading = self.updater.is_downloading();
                 let progress = self.updater.download_progress();
-                egui::Modal::new(egui::Id::new("modal-update")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("modal-update")).show(ctx, |ui| {
                     ui.set_width(520.0);
                     match result.as_deref() {
                         Some(r) if r.can_download => {
@@ -552,7 +614,7 @@ impl App {
                 });
             }
             Dialog::CloseWhileRunning => {
-                egui::Modal::new(egui::Id::new("modal-close")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("modal-close")).show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.heading("Stop converting?");
                     ui.label("Files in progress are not saved; finished ones stay.");
@@ -572,9 +634,36 @@ impl App {
                     });
                 });
             }
+            Dialog::FlacWarning => {
+                let modal = egui::Modal::new(egui::Id::unique("modal-flac")).show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.heading("Choose the FLAC compression level?");
+                    ui.add_space(4.0);
+                    ui.label("FLAC files are made at level 5, the standard that every player handles.");
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Levels above 5 can make files that some car stereos and other hardware players cannot play: they stutter, skip, or refuse the file.")
+                            .color(theme::CAUTION),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("The sound is the same at every level: higher levels only make the files a little smaller, and take longer.");
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Choose the level").clicked() {
+                            flac_answer = Some(true);
+                        }
+                        if ui.button("Keep level 5").clicked() {
+                            flac_answer = Some(false);
+                        }
+                    });
+                });
+                if modal.should_close() && flac_answer.is_none() {
+                    flac_answer = Some(false);
+                }
+            }
             Dialog::Message(title, text) => {
                 let (title, text) = (title.clone(), text.clone());
-                egui::Modal::new(egui::Id::new("modal-message")).show(ctx, |ui| {
+                egui::Modal::new(egui::Id::unique("modal-message")).show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.heading(title);
                     ui.label(text);
@@ -587,6 +676,15 @@ impl App {
         }
         if close {
             self.dialog = Dialog::None;
+        }
+        if flac_warning {
+            self.dialog = Dialog::FlacWarning;
+        }
+        if let Some(choose) = flac_answer {
+            if choose {
+                self.settings.audio.options.flac_custom_level = true;
+            }
+            self.dialog = Dialog::Settings;
         }
     }
 
@@ -617,6 +715,37 @@ impl App {
     }
 }
 
+impl App {
+    fn screenshot_step(&mut self, ctx: &egui::Context) {
+        let Some((path, frames)) = self.screenshot.as_mut() else { return };
+        *frames += 1;
+        // Wait for files being added and the window to settle, then ask for one picture; close once it is saved.
+        let busy = self.tabs.iter().any(Tab::is_adding) || !self.scans.is_empty();
+        if *frames == 40 && busy {
+            *frames = 39;
+        }
+        if *frames == 40 {
+            let path = path.clone();
+            let done = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
+                let [w, h] = image.resolution();
+                let rgba: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+                if let Ok(file) = std::fs::File::create(&path) {
+                    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    if let Ok(mut writer) = encoder.write_header() {
+                        let _ = writer.write_image_data(&rgba);
+                    }
+                }
+                done.send_viewport_cmd(egui::ViewportCommand::Close);
+                done.request_repaint();
+            })));
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+    }
+}
+
 fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: egui::Stroke) {
     let r = rect.shrink(1.0);
     let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
@@ -637,9 +766,10 @@ impl eframe::App for App {
             let added = tab.poll();
             if added > 0 {
                 let kind = tab.kind;
-                self.toast = Some((format!("Added {added} {} to {}", kind.noun(added), kind.label()), Instant::now()));
+                self.toast = Some((format!("Added {added} {}", kind.noun(added)), Instant::now()));
             }
         }
+        self.poll_scans();
         self.settings.tab = self.current;
 
         // One update check a start, after the window is up (never in a development instance).
@@ -658,7 +788,8 @@ impl eframe::App for App {
         }
         self.taskbar(frame);
         self.save_settings_if_changed();
-        if self.any_running() || self.tabs.iter().any(Tab::is_adding) || self.updater.is_downloading() || self.installing {
+        self.screenshot_step(ctx);
+        if self.any_running() || self.tabs.iter().any(Tab::is_adding) || !self.scans.is_empty() || self.updater.is_downloading() || self.installing {
             ctx.request_repaint_after(Duration::from_millis(150));
         } else if !video_gpus_known() {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -695,7 +826,7 @@ impl eframe::App for App {
                 });
             });
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 8))).show(ui, |ui| {
-            if self.tab().files.is_empty() && !self.tab().is_adding() {
+            if self.tab().files.is_empty() && !self.scanning() {
                 self.empty_state(ui);
             } else {
                 self.list_area(ui);
@@ -705,7 +836,7 @@ impl eframe::App for App {
         // A toast for a few seconds.
         if let Some((text, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(3) {
-                egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -96.0)).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -96.0)).show(&ctx, |ui| {
                     egui::Frame::new().fill(theme::RAISED).stroke(egui::Stroke::new(1.0, theme::HAIRLINE_HOVER)).corner_radius(18).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
                         ui.label(RichText::new(text).color(theme::TEXT));
                     });
@@ -718,7 +849,7 @@ impl eframe::App for App {
         // Files being dragged over the window.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) && !self.tab().files.is_empty() {
             let rect = ctx.content_rect();
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
             painter.rect_filled(rect, 0, Color32::from_black_alpha(140));
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop to add", theme::semibold(26.0), Color32::WHITE);
         }

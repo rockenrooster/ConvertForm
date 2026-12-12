@@ -1,0 +1,62 @@
+name: CI
+
+# Builds and tests ConvertForm on every push and pull request. The native libraries (FFmpeg, x264, x265, SVT-AV1 and the
+# image codecs) take about half an hour to build with vcpkg, so CI uses the bundle `tools\native-bundle.ps1` made from
+# the same vcpkg.json and overlay ports, published as a release asset and pinned by its SHA-256 in vcpkg\native.lock.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --target x86_64-pc-windows-msvc
+
+      - name: Native libraries (pinned bundle)
+        shell: pwsh
+        run: |
+          $lock = Get-Content vcpkg\native.lock -Raw | ConvertFrom-Json
+          $zip = Join-Path $env:RUNNER_TEMP "native.zip"
+          Invoke-WebRequest $lock.url -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $lock.sha256) { throw "The native bundle has SHA-256 $hash, expected $($lock.sha256)." }
+          Expand-Archive $zip -DestinationPath vcpkg_installed -Force
+          if (!(Test-Path vcpkg_installed\x64-windows-static-release\share\ffmpeg\fftools-src\sources.txt)) { throw "The bundle is incomplete." }
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', 'vcpkg/native.lock') }}
+
+      - name: Tests
+        run: cargo test --release --locked --workspace
+
+      - name: Build and self-check
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p cf-app
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          $exe = "target\release\ConvertForm.exe"
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+          if ($text -match '(?i)vcruntime\d+\.dll|msvcp\d+\.dll|api-ms-win-crt-') { throw "ConvertForm.exe links the C runtime dynamically." }
+          $check = Start-Process $exe -ArgumentList "--self-check" -NoNewWindow -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "--self-check failed with exit code $($check.ExitCode)" }
+          "ConvertForm.exe: $([math]::Round((Get-Item $exe).Length / 1MB, 1)) MB" | Out-Host

@@ -608,6 +608,13 @@ else()
     set(WITH_RUBBERBAND OFF)
 endif()
 
+# ConvertForm: every decoder, demuxer, parser, filter and bitstream filter (any input, any ffmpeg option), but only the
+# encoders, muxers and protocols the app writes with (a smaller executable). "null" and "wrapped_avframe" are what
+# `-f null` (crop detection, encoder checks) needs.
+set(CF_ENCODERS "libx264,libx265,libsvtav1,libvpx_vp8,libvpx_vp9,h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf,h264_qsv,hevc_qsv,h264_mf,hevc_mf,aac,aac_mf,libopus,libmp3lame,libvorbis,flac,alac,ac3,eac3,mp2,wmav2,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32be,mov_text,srt,subrip,ass,ssa,webvtt,dvdsub,dvbsub,mjpeg,png,rawvideo,wrapped_avframe")
+set(CF_MUXERS "mp4,mov,ipod,matroska,webm,mp3,flac,ogg,opus,oga,wav,w64,aiff,asf,adts,ac3,eac3,mpegts,avi,null,ffmetadata,srt,ass,webvtt,image2,ipod")
+string(APPEND OPTIONS " --disable-encoders --enable-encoder=${CF_ENCODERS} --disable-muxers --enable-muxer=${CF_MUXERS} --disable-protocols --enable-protocol=file,pipe,data")
+
 set(OPTIONS_CROSS "--enable-cross-compile")
 
 # ffmpeg needs --cross-prefix option to use appropriate tools for cross-compiling.

@@ -340,9 +340,12 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
                 ui.add(egui::Slider::new(&mut o.vorbis_quality, -1..=10)).on_hover_text("6 is about 192 kbps.");
                 ui.end_row();
             }
-            AudioFormat::Flac => {
+            AudioFormat::Flac if o.flac_custom_level => {
+                // The level is chosen in Settings; shown here only as a reminder.
                 label(ui, "Compression");
-                ui.add(egui::Slider::new(&mut o.flac_level, 0..=12)).on_hover_text("Only size and speed change, never the sound.");
+                let level = o.flac_level_used();
+                let color = if level > cf_core::audio::DEFAULT_FLAC_LEVEL { theme::CAUTION } else { theme::QUIET };
+                ui.label(RichText::new(format!("Level {level} (Settings)")).color(color).size(theme::SMALL));
                 ui.end_row();
             }
             _ => {}
@@ -580,7 +583,7 @@ pub fn destination(ui: &mut egui::Ui, kind: Kind, d: &mut Destination) -> bool {
     if d.layout != Layout::BesideOriginal {
         ui.horizontal(|ui| {
             let mut text = d.folder.to_string_lossy().into_owned();
-            let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width((ui.available_width() - 84.0).max(120.0)));
+            let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width((ui.available_width() - 96.0).max(120.0)));
             if edit.changed() {
                 d.folder = text.into();
             }

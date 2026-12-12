@@ -15,6 +15,13 @@ pub struct Raster {
     pub data: Vec<u8>,
 }
 
+/// A dropped picture's buffer goes back to the thread's pool for the next picture (see cf_native::pool).
+impl Drop for Raster {
+    fn drop(&mut self) {
+        cf_native::pool::give(std::mem::take(&mut self.data));
+    }
+}
+
 impl Raster {
     pub fn new(width: u32, height: u32, channels: u8, data: Vec<u8>) -> Result<Raster> {
         if !matches!(channels, 1 | 3 | 4) || data.len() != width as usize * height as usize * channels as usize || width == 0 || height == 0 {
@@ -94,7 +101,7 @@ impl Raster {
         let (w, h, c) = (self.width as usize, self.height as usize, self.channels as usize);
         // Orientations 5-8 swap width and height.
         let (ow, oh) = if orientation >= 5 { (h, w) } else { (w, h) };
-        let mut out = vec![0u8; self.data.len()];
+        let mut out = cf_native::pool::take(self.data.len());
         for y in 0..h {
             let row = &self.data[y * w * c..(y + 1) * w * c];
             for x in 0..w {
@@ -133,7 +140,7 @@ impl Raster {
     }
 
     /// Resizes to exactly `width` x `height` (alpha-aware: colors are premultiplied while filtering).
-    pub fn resize(self, width: u32, height: u32, filter: Filter) -> Result<Raster> {
+    pub fn resize(mut self, width: u32, height: u32, filter: Filter) -> Result<Raster> {
         if width == self.width && height == self.height {
             return Ok(self);
         }
@@ -142,11 +149,16 @@ impl Raster {
             3 => fr::PixelType::U8x3,
             _ => fr::PixelType::U8x4,
         };
-        let src = fr::images::Image::from_vec_u8(self.width, self.height, self.data, pixel_type).map_err(|e| Error::msg(format!("Resize: {e}")))?;
-        let mut dst = fr::images::Image::new(width.max(1), height.max(1), pixel_type);
+        let (width, height) = (width.max(1), height.max(1));
+        let data = std::mem::take(&mut self.data);
+        let src = fr::images::Image::from_vec_u8(self.width, self.height, data, pixel_type).map_err(|e| Error::msg(format!("Resize: {e}")))?;
+        // The output buffer from the pool: the resizer writes every pixel.
+        let out = cf_native::pool::take(width as usize * height as usize * self.channels as usize);
+        let mut dst = fr::images::Image::from_vec_u8(width, height, out, pixel_type).map_err(|e| Error::msg(format!("Resize: {e}")))?;
         let options = fr::ResizeOptions::new().resize_alg(filter.algorithm(self.width, self.height, width, height));
         let mut resizer = fr::Resizer::new();
         resizer.resize(&src, &mut dst, &options).map_err(|e| Error::msg(format!("Resize: {e}")))?;
+        cf_native::pool::give(src.into_vec());
         Ok(Raster { width: dst.width(), height: dst.height(), channels: self.channels, data: dst.into_vec() })
     }
 }

@@ -188,8 +188,11 @@ pub struct AudioOptions {
     pub bitrate: u32,
     /// Vorbis quality -1..10 (6 is about 192 kbps).
     pub vorbis_quality: i8,
-    /// FLAC 0-12 (only size and speed change).
+    /// FLAC 0-12 (only size and speed change), used only when `flac_custom_level` is on.
     pub flac_level: u8,
+    /// The FLAC level is chosen (Settings). Off: always 5, the standard every player handles; above 5 some car stereos
+    /// and other hardware players cannot play the files.
+    pub flac_custom_level: bool,
     /// 0 = same as source (16 or 24); 16, 24 or 32 (float, WAV/AIFF).
     pub bit_depth: u32,
     /// 0 = same as source.
@@ -204,6 +207,16 @@ pub struct AudioOptions {
     pub soxr: bool,
 }
 
+impl AudioOptions {
+    /// The FLAC compression level the encoder gets: 5 unless a level was chosen in Settings.
+    pub fn flac_level_used(&self) -> u8 {
+        if self.flac_custom_level { self.flac_level.min(12) } else { DEFAULT_FLAC_LEVEL }
+    }
+}
+
+/// FLAC's standard level: every hardware player handles it.
+pub const DEFAULT_FLAC_LEVEL: u8 = 5;
+
 impl Default for AudioOptions {
     fn default() -> Self {
         Self {
@@ -212,7 +225,8 @@ impl Default for AudioOptions {
             mp3_quality: 0,
             bitrate: 256,
             vorbis_quality: 6,
-            flac_level: 5,
+            flac_level: DEFAULT_FLAC_LEVEL,
+            flac_custom_level: false,
             bit_depth: 0,
             sample_rate: 0,
             channels: Channels::Keep,
@@ -322,7 +336,7 @@ pub fn convert_file(job: &Job, temp: &Path, options: &AudioOptions, ctx: &Ctx) -
             AudioFormat::Vorbis => Some(options.vorbis_quality.clamp(-1, 10) as i32),
             _ => None,
         },
-        compression_level: (format == AudioFormat::Flac).then_some(options.flac_level.min(12) as i32),
+        compression_level: (format == AudioFormat::Flac).then_some(options.flac_level_used() as i32),
         sample_rate: options.sample_rate,
         channels: match options.channels {
             Channels::Keep => 0,

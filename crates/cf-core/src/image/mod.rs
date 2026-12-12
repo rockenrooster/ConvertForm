@@ -5,6 +5,7 @@
 //! removed), XMP and IPTC across.
 
 pub mod meta;
+mod quantize;
 pub mod raster;
 
 use std::io::Cursor;
@@ -255,6 +256,17 @@ impl Default for ImageOptions {
 }
 
 impl ImageOptions {
+    /// The size the picture is brought to before encoding: [Self::target_size], and for icons at most 256 pixels
+    /// (the icon encoder makes its squares from that), so a big photo is decoded straight at icon size.
+    pub fn working_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let (w, h) = self.target_size(width, height);
+        if self.format != OutputFormat::Ico || (w <= 256 && h <= 256) {
+            return (w, h);
+        }
+        let scale = (256.0 / w as f64).min(256.0 / h as f64);
+        (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1))
+    }
+
     /// The output's size for a picture displayed at `width` x `height`.
     pub fn target_size(&self, width: u32, height: u32) -> (u32, u32) {
         if width == 0 || height == 0 {
@@ -287,6 +299,8 @@ impl ImageOptions {
 #[derive(Debug)]
 pub struct Converted {
     pub bytes: Vec<u8>,
+    /// Bytes to put in at this offset when saving (a JPEG's EXIF and XMP markers), so `bytes` is never copied.
+    pub splice: Option<(usize, Vec<u8>)>,
     pub width: u32,
     pub height: u32,
     /// Something the user may want to know (metadata left out, a frame of an animation used).
@@ -296,6 +310,8 @@ pub struct Converted {
 /// What a decoder gives back.
 struct Decoded {
     raster: Raster,
+    /// The picture's stored size before any shrink-on-load (the JPEG decoder may hand back a scaled-down raster).
+    source: (u32, u32),
     /// EXIF orientation still to apply.
     orientation: u8,
     icc: Option<Vec<u8>>,
@@ -308,7 +324,7 @@ struct Decoded {
 fn from_native(image: cf_native::Image) -> Result<Decoded> {
     let orientation = image.orientation;
     let raster = Raster::new(image.width, image.height, image.channels as u8, image.pixels)?;
-    Ok(Decoded { raster, orientation, icc: image.icc, exif: image.exif, xmp: image.xmp, iptc: None, note: None })
+    Ok(Decoded { source: (image.width, image.height), raster, orientation, icc: image.icc, exif: image.exif, xmp: image.xmp, iptc: None, note: None })
 }
 
 /// Converts one picture. `extension` (lower case, no dot) decides only when the bytes have no signature (TGA).
@@ -326,17 +342,36 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
             && orientation == 1
             && let Ok(bytes) = cf_native::jxl::from_jpeg(data, options.jxl_effort.clamp(1, 9), threads)
         {
-            return Ok(Converted { bytes, width: header.width, height: header.height, note: None });
+            return Ok(Converted { bytes, splice: None, width: header.width, height: header.height, note: None });
         }
     }
 
-    let decoded = decode(data, kind, extension, options, threads)?;
-    let Decoded { raster, orientation, icc, mut exif, xmp, iptc, note } = decoded;
+    if kind == Sniffed::Jpeg
+        && options.format == OutputFormat::Jpeg
+        && options.jpeg_subsampling == Subsampling::Auto
+        && let Some(converted) = jpeg_transcode(data, options)?
+    {
+        return Ok(converted);
+    }
 
-    // Resize in stored orientation, then turn upright (fewer pixels to turn).
+    if kind == Sniffed::Jpeg
+        && options.format == OutputFormat::Webp
+        && !options.webp_lossless
+        && options.quality < 100
+        && !options.webp_sharp_yuv
+        && let Some(converted) = jpeg_to_webp_planes(data, options, threads)?
+    {
+        return Ok(converted);
+    }
+
+    let decoded = decode(data, kind, extension, options, threads)?;
+    let Decoded { raster, source, orientation, icc, mut exif, xmp, iptc, note } = decoded;
+
+    // Resize in stored orientation, then turn upright (fewer pixels to turn). The target comes from the picture's own
+    // size, not from a raster the decoder already shrank.
     let turned = orientation >= 5;
-    let (display_w, display_h) = if turned { (raster.height, raster.width) } else { (raster.width, raster.height) };
-    let (target_w, target_h) = options.target_size(display_w, display_h);
+    let (display_w, display_h) = if turned { (source.1, source.0) } else { (source.0, source.1) };
+    let (target_w, target_h) = options.working_size(display_w, display_h);
     let (stored_w, stored_h) = if turned { (target_h, target_w) } else { (target_w, target_h) };
     let raster = raster.resize(stored_w, stored_h, options.filter)?;
     let raster = raster.orient(orientation);
@@ -357,7 +392,125 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
 
     let (width, height) = (raster.width, raster.height);
     let bytes = encode(raster, options, &meta, iptc.as_deref(), threads)?;
-    Ok(Converted { bytes, width, height, note })
+    let splice = if options.format == OutputFormat::Jpeg { meta::jpeg_marker_splice(&bytes, meta.exif, meta.xmp, iptc.as_deref()) } else { None };
+    Ok(Converted { bytes, splice, width, height, note })
+}
+
+/// JPEG to JPEG at the same size: re-encoded without leaving the YUV domain, keeping the source's chroma subsampling
+/// (no color conversion, nothing lost to it, and no larger than it needs to be). The pixels are not turned, so the
+/// EXIF orientation stays as it was; when the metadata asked for would drop it, the full path turns the pixels.
+fn jpeg_transcode(data: &[u8], options: &ImageOptions) -> Result<Option<Converted>> {
+    let header = cf_native::jpeg::read_header(data).map_err(|e| Error::msg(format!("JPEG: {e}")))?;
+    let markers = meta::jpeg_markers(data);
+    let orientation = markers.exif.as_deref().map_or(1, meta::exif_orientation);
+    let (w, h) = if orientation >= 5 { (header.height, header.width) } else { (header.width, header.height) };
+    if options.target_size(w, h) != (w, h) || (orientation != 1 && options.metadata != Metadata::KeepAll) {
+        return Ok(None);
+    }
+    let Some(bytes) = cf_native::jpeg::transcode(data, options.quality, options.jpeg_optimize, options.jpeg_progressive).map_err(|e| Error::msg(format!("JPEG: {e}")))?
+    else {
+        return Ok(None);
+    };
+    // The ICC profile is in the new file already (unless no metadata at all is wanted: then it is encoded again
+    // without one). EXIF, XMP and IPTC go back in as they were, the location removed if asked.
+    let splice = match options.metadata {
+        Metadata::KeepAll => {
+            let mut exif = markers.exif;
+            if options.strip_gps
+                && let Some(exif) = exif.as_mut()
+            {
+                meta::exif_strip_gps(exif);
+            }
+            meta::jpeg_marker_splice(&bytes, exif.as_deref(), markers.xmp.as_deref(), markers.iptc.as_deref())
+        }
+        Metadata::ColorOnly => None,
+        Metadata::StripAll => {
+            cf_native::pool::give(bytes);
+            return Ok(None);
+        }
+    };
+    Ok(Some(Converted { bytes, splice, width: header.width, height: header.height, note: None }))
+}
+
+/// JPEG to lossy WebP without RGB in between: the JPEG is decoded to its Y, Cb and Cr planes (shrunk while decoding when
+/// the output is at most half the size), each plane is resized on its own, brought from JPEG's full range to WebP's
+/// BT.601 range, turned upright, and handed to the WebP encoder as they are. Both color conversions and the chroma
+/// up- and down-sampling of the RGB route are skipped; the result is the same picture.
+fn jpeg_to_webp_planes(data: &[u8], options: &ImageOptions, threads: u32) -> Result<Option<Converted>> {
+    let header = cf_native::jpeg::read_header(data).map_err(|e| Error::msg(format!("JPEG: {e}")))?;
+    let markers = meta::jpeg_markers(data);
+    let orientation = markers.exif.as_deref().map_or(1, meta::exif_orientation);
+    let turned = orientation >= 5;
+    let (dw, dh) = if turned { (header.height, header.width) } else { (header.width, header.height) };
+    let (tw, th) = options.working_size(dw, dh);
+    let (sw, sh) = if turned { (th, tw) } else { (tw, th) };
+    if sw > 16_383 || sh > 16_383 {
+        return Ok(None);
+    }
+    let scale = if (sw, sh) != (header.width, header.height) { dct_scale(header.width, header.height, sw, sh) } else { (1, 1) };
+    let Some(mut planes) = cf_native::jpeg::decode_planes(data, scale).map_err(|e| Error::msg(format!("JPEG: {e}")))? else {
+        return Ok(None);
+    };
+    let (cw, ch) = (sw.div_ceil(2), sh.div_ceil(2));
+    // JPEG (JFIF) stores full-range BT.601; WebP stores Y in 16-235 and chroma in 16-240.
+    let luma: [u8; 256] = std::array::from_fn(|v| (16.0 + v as f32 * 219.0 / 255.0 + 0.5) as u8);
+    let chroma: [u8; 256] = std::array::from_fn(|v| (128.0 + (v as f32 - 128.0) * 224.0 / 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+    // Chroma is resized with a soft filter, as the RGB route's averaging of 2x2 blocks leaves it: Lanczos on the chroma
+    // planes keeps detail the eye does not see, at about 4% more bytes.
+    let chroma_filter = if options.filter == Filter::Nearest { Filter::Nearest } else { Filter::Bilinear };
+    let plane = |index: usize, planes: &mut [(Vec<u8>, u32, u32); 3], w: u32, h: u32, table: &[u8; 256]| -> Result<Raster> {
+        let filter = if index == 0 { options.filter } else { chroma_filter };
+        let (buffer, pw, ph) = std::mem::take(&mut planes[index]);
+        let mut raster = if buffer.is_empty() {
+            // A gray JPEG: neutral chroma.
+            let mut neutral = cf_native::pool::take(w as usize * h as usize);
+            neutral.fill(128);
+            Raster::new(w, h, 1, neutral)?
+        } else {
+            Raster::new(pw, ph, 1, buffer)?.resize(w, h, filter)?
+        };
+        for value in raster.data.iter_mut() {
+            *value = table[*value as usize];
+        }
+        Ok(raster.orient(orientation))
+    };
+    let y = plane(0, &mut planes.planes, sw, sh, &luma)?;
+    let u = plane(1, &mut planes.planes, cw, ch, &chroma)?;
+    let v = plane(2, &mut planes.planes, cw, ch, &chroma)?;
+
+    let keep_all = options.metadata == Metadata::KeepAll;
+    let icc = if options.metadata == Metadata::StripAll { None } else { planes.icc.take() };
+    let mut exif = if keep_all { markers.exif } else { None };
+    if let Some(exif) = exif.as_mut() {
+        meta::exif_reset_orientation(exif);
+        if options.strip_gps {
+            meta::exif_strip_gps(exif);
+        }
+    }
+    let xmp = if keep_all { markers.xmp.map(|x| xmp_reset_orientation(&x)) } else { None };
+    let meta = cf_native::Meta { icc: icc.as_deref(), exif: exif.as_deref(), xmp: xmp.as_deref() };
+    let webp = cf_native::webp::Options {
+        quality: options.quality.clamp(1, 100) as f32,
+        method: options.webp_effort.min(6),
+        lossless: false,
+        near_lossless: None,
+        exact: false,
+        threads: threads > 1,
+        sharp_yuv: false,
+        alpha_quality: 100,
+    };
+    let (width, height) = (y.width, y.height);
+    let bytes = cf_native::webp::encode_yuv420(&y.data, &u.data, &v.data, width, height, &webp, &meta).map_err(Error::msg)?;
+    Ok(Some(Converted { bytes, splice: None, width, height, note: None }))
+}
+
+/// How much of a JPEG's reduction is left to the resampler after the DCT's own shrink-on-load (1: decode straight at
+/// the smallest scale that still covers the target).
+const DCT_HEADROOM: f64 = 1.0;
+
+/// The JPEG decode scale for a `sw` x `sh` result (see cf_native::jpeg::scale_with_headroom).
+fn dct_scale(width: u32, height: u32, sw: u32, sh: u32) -> (u32, u32) {
+    cf_native::jpeg::scale_with_headroom(width, height, sw, sh, DCT_HEADROOM)
 }
 
 /// The size a picture is displayed at, read from its header only where that is cheap (JPEG, WebP, HEIF, PNG, GIF).
@@ -417,13 +570,14 @@ fn decode_jpeg(data: &[u8], options: &ImageOptions) -> Result<Decoded> {
     let orientation = markers.exif.as_deref().map_or(1, meta::exif_orientation);
     let turned = orientation >= 5;
     let (dw, dh) = if turned { (header.height, header.width) } else { (header.width, header.height) };
-    let (tw, th) = options.target_size(dw, dh);
+    let (tw, th) = options.working_size(dw, dh);
     let (sw, sh) = if turned { (th, tw) } else { (tw, th) };
     // Decode straight at a smaller size when the output is at most half as large (libjpeg-turbo's DCT scaling).
-    let scale = if (sw, sh) != (header.width, header.height) { cf_native::jpeg::scale_for(header.width, header.height, sw, sh) } else { (1, 1) };
+    let scale = if (sw, sh) != (header.width, header.height) { dct_scale(header.width, header.height, sw, sh) } else { (1, 1) };
     let keep_gray = options.format != OutputFormat::Webp && options.format != OutputFormat::Gif;
     let image = cf_native::jpeg::decode(data, scale, keep_gray).map_err(|e| Error::msg(format!("JPEG: {e}")))?;
     let mut decoded = from_native(image)?;
+    decoded.source = (header.width, header.height);
     decoded.orientation = orientation;
     decoded.exif = markers.exif;
     decoded.xmp = markers.xmp;
@@ -457,7 +611,7 @@ fn decode_png(data: &[u8]) -> Result<Decoded> {
     let xmp = info.utf8_text.iter().find(|chunk| chunk.keyword == "XML:com.adobe.xmp").and_then(|chunk| chunk.get_text().ok()).map(String::into_bytes);
     let orientation = exif.as_deref().map_or(1, meta::exif_orientation);
     let note = (info.animation_control.is_some()).then(|| "Animated PNG: the first frame was converted.".to_string());
-    Ok(Decoded { raster, orientation, icc, exif, xmp, iptc: None, note })
+    Ok(Decoded { source: (raster.width, raster.height), raster, orientation, icc, exif, xmp, iptc: None, note })
 }
 
 fn decode_gif(data: &[u8]) -> Result<Decoded> {
@@ -487,7 +641,8 @@ fn decode_gif(data: &[u8]) -> Result<Decoded> {
     }
     let animated = decoder.read_next_frame().ok().flatten().is_some();
     let note = animated.then(|| "Animated GIF: the first frame was converted.".to_string());
-    Ok(Decoded { raster: Raster::new(width.max(1), height.max(1), 4, canvas)?, orientation: 1, icc: None, exif: None, xmp: None, iptc: None, note })
+    let raster = Raster::new(width.max(1), height.max(1), 4, canvas)?;
+    Ok(Decoded { source: (raster.width, raster.height), raster, orientation: 1, icc: None, exif: None, xmp: None, iptc: None, note })
 }
 
 fn decode_tiff(data: &[u8]) -> Result<Decoded> {
@@ -524,7 +679,7 @@ fn decode_tiff(data: &[u8]) -> Result<Decoded> {
         }
         other => return Err(Error::msg(format!("TIFF: {other:?} pictures are not supported."))),
     };
-    Ok(Decoded { raster, orientation, icc, exif: None, xmp: None, iptc: None, note: None })
+    Ok(Decoded { source: (raster.width, raster.height), raster, orientation, icc, exif: None, xmp: None, iptc: None, note: None })
 }
 
 fn decode_with_image(data: &[u8], format: image::ImageFormat) -> Result<Decoded> {
@@ -537,7 +692,7 @@ fn decode_with_image(data: &[u8], format: image::ImageFormat) -> Result<Decoded>
     } else {
         Raster::new(width, height, 3, image.into_rgb8().into_raw())?
     };
-    Ok(Decoded { raster, orientation: 1, icc: None, exif: None, xmp: None, iptc: None, note: None })
+    Ok(Decoded { source: (raster.width, raster.height), raster, orientation: 1, icc: None, exif: None, xmp: None, iptc: None, note: None })
 }
 
 fn encode(raster: Raster, options: &ImageOptions, meta: &cf_native::Meta, iptc: Option<&[u8]>, threads: u32) -> Result<Vec<u8>> {
@@ -563,8 +718,9 @@ fn encode(raster: Raster, options: &ImageOptions, meta: &cf_native::Meta, iptc: 
                 progressive: options.jpeg_progressive,
                 optimize: options.jpeg_optimize,
             };
-            let bytes = cf_native::jpeg::encode(&raster.data, raster.width, raster.height, raster.channels as u32, &jpeg_options, meta.icc).map_err(Error::msg)?;
-            Ok(meta::jpeg_insert_markers(bytes, meta.exif, meta.xmp, iptc))
+            // EXIF, XMP and IPTC are spliced in when the file is written (Converted::splice).
+            let _ = iptc;
+            cf_native::jpeg::encode(&raster.data, raster.width, raster.height, raster.channels as u32, &jpeg_options, meta.icc).map_err(Error::msg)
         }
         OutputFormat::Webp => {
             let raster = if raster.channels == 1 { raster.to_rgb() } else { raster };
@@ -703,17 +859,34 @@ fn encode_bmp(raster: &Raster) -> Vec<u8> {
     out
 }
 
+/// GIF: a 256-color palette from Wu's quantizer, Floyd-Steinberg dithered (see quantize.rs).
 fn encode_gif(raster: Raster) -> Result<Vec<u8>> {
     let fail = |e: gif::EncodingError| Error::msg(format!("GIF: {e}"));
     if raster.width > 65_535 || raster.height > 65_535 {
         return Err(Error::msg("GIF pictures are at most 65535 pixels on a side."));
     }
-    let mut rgba = raster.to_rgba();
+    let raster = if matches!(raster.channels, 3 | 4) { raster } else { raster.to_rgba() };
+    let (width, height, channels) = (raster.width as usize, raster.height as usize, raster.channels as usize);
+    // GIF transparency is all or nothing: a pixel more than half see-through becomes clear, the rest opaque.
+    let has_clear = channels == 4 && raster.data.chunks_exact(4).any(|p| p[3] < 128);
+    let palette = quantize::palette(&raster.data, channels, if has_clear { 255 } else { 256 });
+    let clear = has_clear.then_some(palette.len() as u8);
+    let indexes = quantize::remap(&raster.data, channels, width, height, &palette, clear);
+    let mut colors: Vec<u8> = palette.iter().flatten().copied().collect();
+    if has_clear || colors.is_empty() {
+        colors.extend([0, 0, 0]);
+    }
+    let frame = gif::Frame {
+        width: width as u16,
+        height: height as u16,
+        palette: Some(colors),
+        transparent: clear,
+        buffer: std::borrow::Cow::Owned(indexes),
+        ..Default::default()
+    };
     let mut out = Vec::new();
     {
-        let mut encoder = gif::Encoder::new(&mut out, rgba.width as u16, rgba.height as u16, &[]).map_err(fail)?;
-        // NeuQuant at speed 10: a good palette without the wait.
-        let frame = gif::Frame::from_rgba_speed(rgba.width as u16, rgba.height as u16, &mut rgba.data, 10);
+        let mut encoder = gif::Encoder::new(&mut out, width as u16, height as u16, &[]).map_err(fail)?;
         encoder.write_frame(&frame).map_err(fail)?;
     }
     Ok(out)
@@ -727,7 +900,7 @@ fn encode_ico(raster: Raster, options: &ImageOptions) -> Result<Vec<u8>> {
     let mut images = Vec::with_capacity(sizes.len());
     for &size in sizes {
         let square = if size == 256 { largest.clone() } else { largest.clone().resize(size, size, options.filter)? };
-        let png = encode_png(&square, 9, &cf_native::Meta::default())?;
+        let png = encode_png(&square, 6, &cf_native::Meta::default())?;
         images.push((size, png));
     }
     let mut out = Vec::new();
@@ -813,6 +986,133 @@ mod tests {
                 assert_eq!(&back.raster.data[..3], &raster.data[..3], "{format:?}");
             }
         }
+    }
+
+    /// A 400x300 photo-like JPEG, optionally with an EXIF orientation.
+    fn sample_jpeg(orientation: Option<u16>) -> Vec<u8> {
+        let pixels: Vec<u8> = (0..400 * 300).flat_map(|i| [(i % 400 * 255 / 400) as u8, (i / 400 * 255 / 300) as u8, 90]).collect();
+        let options = cf_native::jpeg::EncodeOptions { quality: 90, subsampling: cf_native::jpeg::TJSAMP_420, progressive: false, optimize: false };
+        let jpeg = cf_native::jpeg::encode(&pixels, 400, 300, 3, &options, None).unwrap();
+        match orientation {
+            None => jpeg,
+            Some(o) => {
+                let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+                exif.extend_from_slice(&o.to_le_bytes());
+                exif.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+                meta::jpeg_insert_markers(jpeg, Some(&exif), None, None)
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_resizes_are_exact_after_shrink_on_load() {
+        let jpeg = sample_jpeg(None);
+        for (resize, expect) in [(Resize::Percent, (100, 75)), (Resize::Fit, (160, 120)), (Resize::Keep, (400, 300))] {
+            for format in [OutputFormat::Png, OutputFormat::Bmp, OutputFormat::Jpeg, OutputFormat::Webp] {
+                let options = ImageOptions { format, resize, percent: 25.0, max_width: 160, max_height: 160, ..Default::default() };
+                let out = convert(&jpeg, "jpg", &options, 1).unwrap();
+                assert_eq!((out.width, out.height), expect, "{resize:?} to {format:?}");
+            }
+        }
+        let ico = convert(&jpeg, "jpg", &ImageOptions { format: OutputFormat::Ico, ..Default::default() }, 1).unwrap();
+        assert_eq!(&ico.bytes[..4], &[0, 0, 1, 0]);
+    }
+
+    /// The file as it is written: the bytes with the splice put in.
+    fn written(converted: &Converted) -> Vec<u8> {
+        match &converted.splice {
+            Some((at, extra)) => [&converted.bytes[..*at], extra, &converted.bytes[*at..]].concat(),
+            None => converted.bytes.clone(),
+        }
+    }
+
+    #[test]
+    fn same_size_jpeg_keeps_its_orientation_tag_and_subsampling() {
+        let jpeg = sample_jpeg(Some(6));
+        let options = ImageOptions { format: OutputFormat::Jpeg, quality: 90, ..Default::default() };
+        let out = convert(&jpeg, "jpg", &options, 1).unwrap();
+        let file = written(&out);
+        assert_eq!((out.width, out.height), (400, 300), "stored size: the pixels were not turned");
+        assert_eq!(meta::jpeg_markers(&file).exif.as_deref().map(meta::exif_orientation), Some(6));
+        assert_eq!(cf_native::jpeg::read_header(&file).unwrap().subsampling, cf_native::jpeg::TJSAMP_420, "4:2:0 kept, not 4:4:4");
+        // Without the EXIF kept, the pixels are turned instead.
+        let stripped = convert(&jpeg, "jpg", &ImageOptions { metadata: Metadata::StripAll, ..options.clone() }, 1).unwrap();
+        assert_eq!((stripped.width, stripped.height), (300, 400));
+        // To WebP the picture is turned upright and the tag reset.
+        let webp = convert(&jpeg, "jpg", &ImageOptions { format: OutputFormat::Webp, ..Default::default() }, 1).unwrap();
+        assert_eq!((webp.width, webp.height), (300, 400));
+    }
+
+    #[test]
+    fn jpeg_to_webp_through_planes_matches_the_rgb_route() {
+        let jpeg = sample_jpeg(Some(6));
+        let options = ImageOptions { format: OutputFormat::Webp, quality: 90, resize: Resize::Percent, percent: 50.0, ..Default::default() };
+        let planes = jpeg_to_webp_planes(&jpeg, &options, 1).unwrap().unwrap();
+        assert_eq!((planes.width, planes.height), (150, 200), "turned upright and halved");
+        let rgb_route = {
+            let decoded = decode(&jpeg, Sniffed::Jpeg, "jpg", &options, 1).unwrap();
+            let raster = decoded.raster.resize(200, 150, Filter::Lanczos3).unwrap().orient(6);
+            encode(raster, &options, &cf_native::Meta::default(), None, 1).unwrap()
+        };
+        let a = cf_native::webp::decode(&planes.bytes).unwrap();
+        let b = cf_native::webp::decode(&rgb_route).unwrap();
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let diff: f64 = a.pixels.iter().zip(&b.pixels).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.pixels.len() as f64;
+        assert!(diff < 2.5, "mean difference {diff}");
+    }
+
+    /// GIF quality and speed against NeuQuant on a real photo (run by hand: --ignored). Measured once on a 1.5-MP photo,
+    /// one thread: Wu + Floyd-Steinberg 61 ms, PSNR 28.43 dB, blurred 41.37 dB; libimagequant at speed 4 775 ms,
+    /// 28.57 dB, 37.05 dB; at speed 10 253 ms, 27.66 dB, 38.66 dB; NeuQuant 251 ms, 29.02 dB, 38.01 dB.
+    /// PSNR of the pixels, and of the pictures blurred 3x3 (closer to how dithering is seen).
+    #[test]
+    #[ignore]
+    fn gif_quality() {
+        let Ok(path) = std::env::var("CF_GIF_SAMPLE") else { return };
+        let data = std::fs::read(path).unwrap();
+        let options = ImageOptions { format: OutputFormat::Png, resize: Resize::Percent, percent: 25.0, ..Default::default() };
+        let decoded = decode(&data, Sniffed::Jpeg, "jpg", &options, 1).unwrap();
+        let (w, h) = options.working_size(decoded.source.0, decoded.source.1);
+        let raster = decoded.raster.resize(w, h, Filter::Lanczos3).unwrap().to_rgb();
+        let (w, h) = (raster.width as usize, raster.height as usize);
+        let blur = |px: &[u8]| -> Vec<f64> {
+            let mut out = vec![0.0; px.len()];
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    for c in 0..3 {
+                        let mut s = 0.0;
+                        for dy in 0..3 {
+                            for dx in 0..3 {
+                                s += px[((y + dy - 1) * w + x + dx - 1) * 3 + c] as f64;
+                            }
+                        }
+                        out[(y * w + x) * 3 + c] = s / 9.0;
+                    }
+                }
+            }
+            out
+        };
+        let reference = blur(&raster.data);
+        let report = |name: &str, ms: f64, pal: &[[u8; 3]], idx: &[u8]| {
+            let px: Vec<u8> = idx.iter().flat_map(|&i| pal[i as usize]).collect();
+            let mse = px.iter().zip(&raster.data).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / px.len() as f64;
+            let blurred = blur(&px);
+            let bmse = blurred.iter().zip(&reference).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / px.len() as f64;
+            let psnr = |m: f64| 10.0 * (255.0f64 * 255.0 / m).log10();
+            println!("{name:24} {ms:7.1} ms   PSNR {:5.2} dB   blurred {:5.2} dB", psnr(mse), psnr(bmse));
+        };
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        one.install(|| {
+            let t = std::time::Instant::now();
+            let pal = quantize::palette(&raster.data, 3, 256);
+            let idx = quantize::remap(&raster.data, 3, w, h, &pal, None);
+            report("Wu + Floyd-Steinberg", t.elapsed().as_secs_f64() * 1e3, &pal, &idx);
+            let mut rgba = raster.clone().to_rgba();
+            let t = std::time::Instant::now();
+            let frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba.data, 10);
+            let pal: Vec<[u8; 3]> = frame.palette.as_ref().unwrap().chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+            report("NeuQuant speed 10", t.elapsed().as_secs_f64() * 1e3, &pal, &frame.buffer);
+        });
     }
 
     #[test]

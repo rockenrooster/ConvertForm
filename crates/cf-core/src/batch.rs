@@ -93,6 +93,9 @@ pub struct Shared {
     created_dirs: Mutex<HashSet<PathBuf>>,
     /// Inputs by lower-case file name: an existing output may be one of them reached through another path.
     inputs_by_name: HashMap<String, Vec<usize>>,
+    /// The order files are taken in: largest first, so the batch does not end with one big file running alone while
+    /// the other cores wait (the list keeps its own order).
+    order: Vec<usize>,
 }
 
 impl Shared {
@@ -104,7 +107,10 @@ impl Shared {
                 inputs_by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push(i);
             }
         }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(jobs[i].input.size));
         Arc::new(Shared {
+            order,
             jobs,
             status: (0..n).map(|_| AtomicU8::new(0)).collect(),
             fraction: (0..n).map(|_| AtomicU32::new(0)).collect(),
@@ -298,6 +304,21 @@ pub struct RunOptions {
     pub priority: win::Priority,
 }
 
+/// How many files run at once when the count is automatic. One per logical CPU; with fewer files, one each. When the
+/// files do not fill whole rounds, a few more workers, so the last round is not left to a handful of cores while the
+/// rest wait: 40 files on 32 CPUs run as one round of 40 (the system shares the CPUs and they finish together) rather
+/// than 32 and then 8. Extra workers only while free memory allows; `per_file` is a generous guess at one file's peak.
+pub fn auto_workers(files: usize, cpus: usize, per_file: u64) -> usize {
+    let cpus = cpus.max(1);
+    if files <= cpus {
+        return files.max(1);
+    }
+    let balanced = files.div_ceil(files / cpus);
+    let spare = (win::available_memory() / 2).saturating_sub((cpus as u64).saturating_mul(per_file));
+    let extra = usize::try_from(spare / per_file.max(1)).unwrap_or(usize::MAX);
+    balanced.min(cpus.saturating_add(extra))
+}
+
 /// Converts every job with `workers` threads. `work` writes the output to the temporary path it is given; the
 /// runner checks it, renames it into place and copies the input's dates. Returns when every worker is done.
 pub fn run(shared: &Arc<Shared>, options: RunOptions, work: &(dyn Fn(&Job, &Path, &Ctx) -> Result<Outcome> + Sync)) {
@@ -330,6 +351,8 @@ pub fn run_in_pool(shared: &Arc<Shared>, options: RunOptions, work: &(dyn Fn(&Jo
 
 fn worker(shared: &Shared, next: &AtomicUsize, options: RunOptions, work: &(dyn Fn(&Job, &Path, &Ctx) -> Result<Outcome> + Sync)) {
     win::set_current_thread_priority(options.priority);
+    // Big buffers are reused from file to file; they go when the batch's threads end.
+    cf_native::pool::keep_buffers();
     loop {
         if shared.canceled() {
             break;
@@ -337,12 +360,13 @@ fn worker(shared: &Shared, next: &AtomicUsize, options: RunOptions, work: &(dyn 
         while shared.is_paused() && !shared.canceled() {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        if index >= shared.total() {
+        let position = next.fetch_add(1, Ordering::Relaxed);
+        if position >= shared.total() {
             break;
         }
+        let index = shared.order[position];
         let job = &shared.jobs[index];
-        let remaining = shared.total() - index;
+        let remaining = shared.total() - position;
         let threads = (options.cpu_threads / remaining.min(options.workers).max(1)).max(1) as u32;
         shared.running.fetch_add(1, Ordering::Relaxed);
         shared.set_status(index, Status::Running);
@@ -451,6 +475,18 @@ fn one(job: &Job, ctx: &Ctx, options: RunOptions, work: &(dyn Fn(&Job, &Path, &C
 mod tests {
     use super::*;
     use crate::input::Kind;
+
+    #[test]
+    fn automatic_workers_fill_whole_rounds() {
+        let small = 1 << 20;
+        assert_eq!(auto_workers(0, 32, small), 1);
+        assert_eq!(auto_workers(20, 32, small), 20);
+        assert_eq!(auto_workers(40, 32, small), 40, "one round of 40 rather than 32 and 8");
+        assert_eq!(auto_workers(64, 32, small), 32);
+        assert_eq!(auto_workers(100, 32, small), 34, "three rounds of 34, 34 and 32");
+        assert_eq!(auto_workers(1000, 32, small), 33);
+        assert_eq!(auto_workers(40, 32, u64::MAX / 4), 32, "no extra workers without the memory for them");
+    }
 
     fn jobs(dir: &Path, n: usize) -> Vec<Job> {
         (0..n)

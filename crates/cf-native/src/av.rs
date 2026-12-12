@@ -44,6 +44,7 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn cf_av_quiet();
     fn cf_av_has_encoder(name: *const c_char) -> c_int;
     fn cf_av_has_muxer(name: *const c_char) -> c_int;
     fn cf_av_version() -> *const c_char;
@@ -77,6 +78,11 @@ pub fn thumbnail(path: &str, at: f64, max_w: u32, max_h: u32) -> Result<Image> {
         return Err(err.text("No picture could be read."));
     }
     Ok(image.into_image())
+}
+
+/// Silences FFmpeg's own log in this process (in-process work reports its errors itself). Not for the worker.
+pub fn quiet() {
+    unsafe { cf_av_quiet() };
 }
 
 pub fn has_encoder(name: &str) -> bool {

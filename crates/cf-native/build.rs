@@ -252,7 +252,8 @@ fn link_libraries(lib: &Path) {
             continue;
         }
         match [format!("{name}.lib"), format!("lib{name}.lib")].into_iter().find(|file| lib.join(file).is_file()) {
-            Some(file) => println!("cargo:rustc-link-lib=static={}", file.trim_end_matches(".lib")),
+            // -bundle: the libraries stay where vcpkg put them (no copy of 900 MB of static libraries into the rlib).
+            Some(file) => println!("cargo:rustc-link-lib=static:-bundle={}", file.trim_end_matches(".lib")),
             None => println!("cargo:rustc-link-lib=dylib={name}"),
         }
     }

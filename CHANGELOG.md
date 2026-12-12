@@ -1,0 +1,21 @@
+# Changelog
+
+Notes for each version, newest first. The app shows the notes of the versions after yours when it offers an update.
+
+## Unreleased
+
+- First release: images, audio and video converted in batches by one small program with no runtime to install.
+- Images: JPEG, PNG, WebP, HEIC/HEIF, AVIF, JPEG XL, TIFF, GIF, BMP, ICO, TGA, QOI and PNM in; JPEG, WebP, JPEG XL,
+  PNG, TIFF, BMP, GIF and multi-size ICO out. Resize by percentage, to fit a box, by the longest side, width or
+  height; EXIF orientation applied; EXIF, XMP, IPTC and color profiles kept (location removable); JPEGs re-packed as
+  JPEG XL without loss.
+- Audio: anything FFmpeg reads (and the sound of videos) to MP3, AAC, Opus, Vorbis, FLAC, ALAC, WAV, AIFF or WMA, with
+  tags and cover art; files already in the target format are copied instead of re-encoded; loudness evened out
+  (EBU R128) on request.
+- Video: H.264, H.265 (10-bit), AV1 (SVT-AV1) and VP9 on the processor, or NVIDIA, AMD and Intel graphics-card
+  encoders; presets from "Balanced" to "Remux"; resolution, frame rate, deinterlacing, denoising, auto-crop; every
+  audio track and subtitle kept; several encodes at once, sized to the processor.
+- Batches use every core; outputs never replace an input, are written under a temporary name and renamed when
+  complete, and keep the originals' dates. Pause, stop, retry the failed files.
+- Resizer3's and AudioConverter's saved settings are imported on the first start.
+- Updates: signed releases on GitHub, checked at start (Settings can turn it off), installed with one click.

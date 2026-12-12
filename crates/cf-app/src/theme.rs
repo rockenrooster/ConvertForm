@@ -121,11 +121,6 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
-/// A panel's frame: the panel colour, a hairline, the panel radius.
-pub fn card() -> egui::Frame {
-    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0, HAIRLINE)).corner_radius(R_PANEL).inner_margin(Margin::same(14))
-}
-
 /// A small letter-spaced capital label for sections.
 pub fn section(ui: &mut egui::Ui, text: &str) {
     let mut job = egui::text::LayoutJob::default();

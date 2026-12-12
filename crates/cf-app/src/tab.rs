@@ -70,11 +70,6 @@ impl Tab {
         }
     }
 
-    /// Which kinds of file this tab takes (audio takes videos too: their sound is converted).
-    pub fn accepts(&self, kind: Kind) -> bool {
-        kind == self.kind || (self.kind == Kind::Audio && kind == Kind::Video)
-    }
-
     pub fn is_running(&self) -> bool {
         self.runner.as_ref().is_some_and(|r| !r.is_finished())
     }

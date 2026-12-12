@@ -20,3 +20,8 @@
 /.vs/
 /.vscode/
 /.claude/settings.local.json
+
+# Benchmark harness builds
+/tools/bench/*/bin/
+/tools/bench/*/obj/
+__pycache__/

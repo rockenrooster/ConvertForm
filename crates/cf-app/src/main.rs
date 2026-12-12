@@ -23,6 +23,7 @@ fn main() {
         std::process::exit(cf_native::av::ffmpeg_main(&args));
     }
     cf_core::log::install_panic_hook();
+    cf_native::av::quiet();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--self-check") => {

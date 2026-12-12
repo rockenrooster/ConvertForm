@@ -39,14 +39,72 @@ pub fn prepare(kind: Kind, files: &[InputFile], settings: &Settings) -> Result<A
 }
 
 fn image_file(job: &Job, temp: &Path, options: &image::ImageOptions, ctx: &Ctx) -> Result<Outcome> {
-    let data = std::fs::read(&job.input.path)?;
+    let data = read_pooled(&job.input.path)?;
     let extension = util::extension_lower(&job.input.path);
-    let converted = image::convert(&data, &extension, options, ctx.threads)?;
+    let converted = image::convert(&data, &extension, options, ctx.threads);
+    cf_native::pool::give(data);
+    let converted = converted?;
     if ctx.canceled() {
+        cf_native::pool::give(converted.bytes);
         return Ok(Outcome::default());
     }
-    std::fs::write(temp, &converted.bytes)?;
+    let written = write_spliced(temp, &converted.bytes, converted.splice.as_ref());
+    cf_native::pool::give(converted.bytes);
+    written?;
     Ok(Outcome { note: converted.note })
+}
+
+/// Reads a whole file into a buffer from the worker's pool.
+fn read_pooled(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let expected = file.metadata()?.len() as usize;
+    let mut buffer = cf_native::pool::take(expected);
+    let mut filled = 0;
+    let result = loop {
+        if filled == buffer.len() {
+            // At the expected end: anything more (the file grew) is read the ordinary way.
+            let mut rest = Vec::new();
+            match file.read_to_end(&mut rest) {
+                Ok(_) => {
+                    buffer.extend_from_slice(&rest);
+                    break Ok(());
+                }
+                Err(e) => break Err(e),
+            }
+        }
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => {
+                buffer.truncate(filled);
+                break Ok(());
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    match result {
+        Ok(()) => Ok(buffer),
+        Err(e) => {
+            cf_native::pool::give(buffer);
+            Err(e.into())
+        }
+    }
+}
+
+/// Writes `bytes` with `splice` put in at its offset (a JPEG's EXIF and XMP markers), without joining them in memory.
+fn write_spliced(path: &Path, bytes: &[u8], splice: Option<&(usize, Vec<u8>)>) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    match splice {
+        Some((at, extra)) if *at <= bytes.len() => {
+            file.write_all(&bytes[..*at])?;
+            file.write_all(extra)?;
+            file.write_all(&bytes[*at..])?;
+        }
+        _ => file.write_all(bytes)?,
+    }
+    Ok(())
 }
 
 /// Runs the batch to the end (blocking). `settings` is a snapshot taken when it started.
@@ -56,12 +114,17 @@ pub fn run(kind: Kind, shared: &Arc<Shared>, settings: &Settings) {
     match kind {
         Kind::Image => {
             let options = settings.images.options.clone();
-            let run = RunOptions { workers: settings.workers(), keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
+            // A decoded picture is up to about 8 times its file (JPEG), with the resize and output buffers beside it.
+            let largest = shared.jobs.iter().map(|j| j.input.size).max().unwrap_or(0);
+            let per_file = largest.saturating_mul(8).clamp(32 << 20, 1536 << 20);
+            let workers = if settings.threads == 0 { batch::auto_workers(shared.total(), cpus, per_file) } else { settings.workers() };
+            let run = RunOptions { workers, keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
             batch::run_in_pool(shared, run, &|job, temp, ctx| image_file(job, temp, &options, ctx));
         }
         Kind::Audio => {
             let options = settings.audio.options.clone();
-            let run = RunOptions { workers: settings.workers(), keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
+            let workers = if settings.threads == 0 { batch::auto_workers(shared.total(), cpus, 96 << 20) } else { settings.workers() };
+            let run = RunOptions { workers, keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
             batch::run(shared, run, &|job, temp, ctx| audio::convert_file(job, temp, &options, ctx));
         }
         Kind::Video => {

@@ -4,6 +4,7 @@
 
 pub mod av;
 pub mod jpeg;
+pub mod pool;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::null_mut;
@@ -37,8 +38,7 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Pixel buffers for the C side, from Rust's global allocator (so [Image::pixels] can own them without a copy).
 #[unsafe(no_mangle)]
 pub extern "C" fn cf_rust_alloc(size: usize) -> *mut u8 {
-    let Ok(layout) = std::alloc::Layout::array::<u8>(size.max(1)) else { return null_mut() };
-    unsafe { std::alloc::alloc(layout) }
+    pool::lend(size)
 }
 
 /// Frees a buffer from [cf_rust_alloc] that Rust never took over (a failed decode).
@@ -50,8 +50,8 @@ pub unsafe extern "C" fn cf_rust_free(p: *mut u8, size: usize) {
     if p.is_null() {
         return;
     }
-    if let Ok(layout) = std::alloc::Layout::array::<u8>(size.max(1)) {
-        unsafe { std::alloc::dealloc(p, layout) };
+    if let Some(buffer) = unsafe { pool::reclaim(p, size) } {
+        pool::give(buffer);
     }
 }
 
@@ -94,8 +94,8 @@ impl CfImage {
         let pixels = if self.pixels.is_null() {
             Vec::new()
         } else {
-            // SAFETY: allocated by cf_rust_alloc with exactly pixels_size bytes, all written by the decoder.
-            unsafe { Vec::from_raw_parts(self.pixels, self.pixels_size, self.pixels_size.max(1)) }
+            // SAFETY: lent by cf_rust_alloc on this thread for pixels_size bytes, all written by the decoder.
+            unsafe { pool::reclaim(self.pixels, self.pixels_size) }.unwrap_or_default()
         };
         self.pixels = null_mut();
         self.pixels_size = 0;
@@ -164,6 +164,21 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         channels: u32,
+        options: *const CfWebpOptions,
+        meta: *const CfMeta,
+        out: *mut *mut u8,
+        out_size: *mut usize,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn cf_webp_encode_yuv420(
+        y: *const u8,
+        u: *const u8,
+        v: *const u8,
+        width: u32,
+        height: u32,
+        y_stride: u32,
+        uv_stride: u32,
         options: *const CfWebpOptions,
         meta: *const CfMeta,
         out: *mut *mut u8,
@@ -277,6 +292,35 @@ pub mod webp {
         pub threads: bool,
         pub sharp_yuv: bool,
         pub alpha_quality: u8,
+    }
+
+    /// Lossy WebP from YUV 4:2:0 planes in WebP's own range (BT.601 limited): `y` is width x height, `u` and `v` are
+    /// (width+1)/2 x (height+1)/2, rows packed.
+    pub fn encode_yuv420(y: &[u8], u: &[u8], v: &[u8], width: u32, height: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        if y.len() < (width * height) as usize || u.len() < (cw * ch) as usize || v.len() < (cw * ch) as usize {
+            return Err("WebP: the planes are smaller than the picture.".into());
+        }
+        let native = CfWebpOptions {
+            quality: options.quality,
+            method: options.method as c_int,
+            lossless: 0,
+            near_lossless: 100,
+            exact: 0,
+            threads: options.threads as c_int,
+            sharp_yuv: 0,
+            alpha_quality: options.alpha_quality as c_int,
+        };
+        let meta = CfMeta::from(meta);
+        let (mut out, mut size) = (null_mut(), 0usize);
+        let mut err = ErrBuf::new();
+        let rc = unsafe {
+            cf_webp_encode_yuv420(y.as_ptr(), u.as_ptr(), v.as_ptr(), width, height, width, cw, &native, &meta, &mut out, &mut size, err.ptr(), err.len())
+        };
+        if rc != 0 {
+            return Err(err.text("The WebP encoder failed."));
+        }
+        Ok(take_malloc(out, size))
     }
 
     pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {

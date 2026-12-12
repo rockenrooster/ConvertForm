@@ -240,6 +240,29 @@ fn push_segment(out: &mut Vec<u8>, marker: u8, header: &[u8], body: &[u8]) -> bo
     true
 }
 
+/// Where EXIF, XMP and IPTC markers go in an encoded JPEG (after its JFIF header; the ICC profile is already in it),
+/// and the marker bytes: written in between when the file is saved, so the JPEG itself is never copied.
+pub fn jpeg_marker_splice(jpeg: &[u8], exif: Option<&[u8]>, xmp: Option<&[u8]>, iptc: Option<&[u8]>) -> Option<(usize, Vec<u8>)> {
+    if exif.is_none() && xmp.is_none() && iptc.is_none() || jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut at = 2;
+    if jpeg.len() > 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0 {
+        at = (4 + u16::from_be_bytes([jpeg[4], jpeg[5]]) as usize).min(jpeg.len());
+    }
+    let mut segments = Vec::with_capacity(exif.map_or(0, <[u8]>::len) + xmp.map_or(0, <[u8]>::len) + iptc.map_or(0, <[u8]>::len) + 64);
+    if let Some(exif) = exif {
+        push_segment(&mut segments, 0xE1, EXIF_HEADER, exif);
+    }
+    if let Some(xmp) = xmp {
+        push_segment(&mut segments, 0xE1, XMP_HEADER, xmp);
+    }
+    if let Some(iptc) = iptc {
+        push_segment(&mut segments, 0xED, &[], iptc);
+    }
+    (!segments.is_empty()).then_some((at, segments))
+}
+
 /// Puts EXIF, XMP and IPTC markers into an encoded JPEG, after its JFIF header (the ICC profile is already in it).
 pub fn jpeg_insert_markers(jpeg: Vec<u8>, exif: Option<&[u8]>, xmp: Option<&[u8]>, iptc: Option<&[u8]>) -> Vec<u8> {
     if exif.is_none() && xmp.is_none() && iptc.is_none() || jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {

@@ -36,6 +36,9 @@ static const char *av_err(int code, char *buffer, size_t size) {
     return buffer;
 }
 
+/* In-process work reports its own errors; FFmpeg's own log lines would only be noise on a console. */
+void cf_av_quiet(void) { av_log_set_level(AV_LOG_QUIET); }
+
 int cf_av_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
 
 int cf_av_has_muxer(const char *name) { return av_guess_format(name, NULL, NULL) != NULL; }
@@ -535,37 +538,52 @@ int cf_audio_transcode(const CfAudioJob *job, CfProgressFn progress, void *ctx, 
         transcode_free(&t);
         return -1;
     }
-    t.enc = avcodec_alloc_context3(encoder);
-    if (!t.enc) {
-        transcode_free(&t);
-        return -1;
-    }
-    t.enc->sample_rate = pick_sample_rate(t.enc, job->sample_rate > 0 ? job->sample_rate : t.dec->sample_rate);
-    if ((ret = pick_layout(t.enc, &t.dec->ch_layout, job->channels, &t.enc->ch_layout)) < 0) {
-        transcode_free(&t);
-        return -1;
-    }
     int bits = job->bits;
     if (bits == 0 && (!strcmp(job->encoder, "flac") || !strcmp(job->encoder, "alac"))) {
         /* Keep the source's depth: 24-bit stays 24-bit, everything else 16. */
         int src_bits = in_st->codecpar->bits_per_raw_sample ? in_st->codecpar->bits_per_raw_sample : av_get_bytes_per_sample(t.dec->sample_fmt) * 8;
         bits = src_bits > 16 ? 24 : 16;
     }
-    t.enc->sample_fmt = pick_sample_fmt(t.enc, t.dec->sample_fmt, bits);
-    if (bits == 24 && (t.enc->sample_fmt == AV_SAMPLE_FMT_S32 || t.enc->sample_fmt == AV_SAMPLE_FMT_S32P)) t.enc->bits_per_raw_sample = 24;
-    t.enc->time_base = (AVRational){1, t.enc->sample_rate};
-    if (job->vbr_quality >= 0) {
-        t.enc->flags |= AV_CODEC_FLAG_QSCALE;
-        t.enc->global_quality = FF_QP2LAMBDA * job->vbr_quality;
-    } else if (job->bit_rate > 0) {
-        t.enc->bit_rate = job->bit_rate;
+    /* Some encoders do not list what they accept (libopus refuses "5.1(side)", WMA anything above stereo and 48 kHz):
+     * when the first choice is refused, the standard layout for the channel count, then stereo at 48 kHz at most. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        avcodec_free_context(&t.enc);
+        t.enc = avcodec_alloc_context3(encoder);
+        if (!t.enc) {
+            transcode_free(&t);
+            return -1;
+        }
+        int rate = pick_sample_rate(t.enc, job->sample_rate > 0 ? job->sample_rate : t.dec->sample_rate);
+        if (attempt == 0) {
+            if ((ret = pick_layout(t.enc, &t.dec->ch_layout, job->channels, &t.enc->ch_layout)) < 0) {
+                transcode_free(&t);
+                return -1;
+            }
+        } else if (attempt == 1) {
+            int n = job->channels > 0 ? job->channels : t.dec->ch_layout.nb_channels;
+            av_channel_layout_default(&t.enc->ch_layout, n > 0 ? n : 2);
+        } else {
+            av_channel_layout_default(&t.enc->ch_layout, (job->channels == 1 || t.dec->ch_layout.nb_channels == 1) ? 1 : 2);
+            if (rate > 48000) rate = pick_sample_rate(t.enc, 48000);
+        }
+        t.enc->sample_rate = rate;
+        t.enc->sample_fmt = pick_sample_fmt(t.enc, t.dec->sample_fmt, bits);
+        if (bits == 24 && (t.enc->sample_fmt == AV_SAMPLE_FMT_S32 || t.enc->sample_fmt == AV_SAMPLE_FMT_S32P)) t.enc->bits_per_raw_sample = 24;
+        t.enc->time_base = (AVRational){1, t.enc->sample_rate};
+        if (job->vbr_quality >= 0) {
+            t.enc->flags |= AV_CODEC_FLAG_QSCALE;
+            t.enc->global_quality = FF_QP2LAMBDA * job->vbr_quality;
+        } else if (job->bit_rate > 0) {
+            t.enc->bit_rate = job->bit_rate;
+        }
+        if (job->compression_level >= 0) t.enc->compression_level = job->compression_level;
+        if (t.out->oformat->flags & AVFMT_GLOBALHEADER) t.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        AVDictionary *enc_opts = NULL;
+        if (job->encoder_options && *job->encoder_options) av_dict_parse_string(&enc_opts, job->encoder_options, "=", ":", 0);
+        ret = avcodec_open2(t.enc, encoder, &enc_opts);
+        av_dict_free(&enc_opts);
+        if (ret >= 0) break;
     }
-    if (job->compression_level >= 0) t.enc->compression_level = job->compression_level;
-    if (t.out->oformat->flags & AVFMT_GLOBALHEADER) t.enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    AVDictionary *enc_opts = NULL;
-    if (job->encoder_options && *job->encoder_options) av_dict_parse_string(&enc_opts, job->encoder_options, "=", ":", 0);
-    ret = avcodec_open2(t.enc, encoder, &enc_opts);
-    av_dict_free(&enc_opts);
     if (ret < 0) {
         set_err(err, errlen, "The %s encoder could not start with these settings (%s).", job->encoder, av_err(ret, text, sizeof(text)));
         transcode_free(&t);

@@ -29,6 +29,7 @@ pub const TJCS_CMYK: i32 = 3;
 pub const TJCS_YCCK: i32 = 4;
 
 const TJPARAM_STOPONWARNING: c_int = 0;
+const TJPARAM_NOREALLOC: c_int = 2;
 const TJPARAM_QUALITY: c_int = 3;
 const TJPARAM_SUBSAMP: c_int = 4;
 const TJPARAM_JPEGWIDTH: c_int = 5;
@@ -68,6 +69,34 @@ unsafe extern "C" {
     fn tj3Free(buffer: *mut c_void);
     fn tj3SetICCProfile(handle: TjHandle, icc: *mut c_uchar, size: usize) -> c_int;
     fn tj3GetICCProfile(handle: TjHandle, icc: *mut *mut c_uchar, size: *mut usize) -> c_int;
+    fn tj3YUVBufSize(width: c_int, align: c_int, height: c_int, subsamp: c_int) -> usize;
+    fn tj3JPEGBufSize(width: c_int, height: c_int, subsamp: c_int) -> usize;
+    fn tj3YUVPlaneWidth(component: c_int, width: c_int, subsamp: c_int) -> c_int;
+    fn tj3YUVPlaneHeight(component: c_int, height: c_int, subsamp: c_int) -> c_int;
+    fn tj3DecompressToYUVPlanes8(handle: TjHandle, jpeg: *const c_uchar, size: usize, planes: *mut *mut c_uchar, strides: *mut c_int) -> c_int;
+    fn tj3DecompressToYUV8(handle: TjHandle, jpeg: *const c_uchar, size: usize, dst: *mut c_uchar, align: c_int) -> c_int;
+    fn tj3CompressFromYUV8(handle: TjHandle, src: *const c_uchar, width: c_int, align: c_int, height: c_int, jpeg: *mut *mut c_uchar, size: *mut usize) -> c_int;
+}
+
+/// Runs a TurboJPEG compression into a buffer from the thread's pool (TJPARAM_NOREALLOC): the JPEG lands where it
+/// stays, with no allocation and no copy. `extra` is room for the ICC profile.
+fn compress_into_pool(handle: TjHandle, width: c_int, height: c_int, subsamp: c_int, extra: usize, compress: impl FnOnce(*mut *mut c_uchar, *mut usize) -> c_int) -> Result<Vec<u8>> {
+    let worst = unsafe { tj3JPEGBufSize(width, height, subsamp) };
+    if worst == 0 {
+        return Err(error_text(handle));
+    }
+    let mut buffer = crate::pool::take(worst + extra + 65_536);
+    let mut ptr = buffer.as_mut_ptr();
+    let mut size = buffer.len();
+    unsafe { tj3Set(handle, TJPARAM_NOREALLOC, 1) };
+    let rc = compress(&mut ptr, &mut size);
+    unsafe { tj3Set(handle, TJPARAM_NOREALLOC, 0) };
+    if rc != 0 || ptr != buffer.as_mut_ptr() || size > buffer.len() {
+        crate::pool::give(buffer);
+        return Err(error_text(handle));
+    }
+    buffer.truncate(size);
+    Ok(buffer)
 }
 
 struct Handle(TjHandle);
@@ -151,6 +180,14 @@ pub fn scaled(dimension: u32, (num, denom): (u32, u32)) -> u32 {
     ((dimension as u64 * num as u64).div_ceil(denom as u64)) as u32
 }
 
+/// The smallest direct decode scale (shrink-on-load) that still leaves `headroom` times the target size for the
+/// resampler to finish: the DCT's block-wise shrink alone aliases more than a good filter.
+pub fn scale_with_headroom(width: u32, height: u32, target_w: u32, target_h: u32, headroom: f64) -> (u32, u32) {
+    let min_w = (target_w as f64 * headroom).ceil() as u32;
+    let min_h = (target_h as f64 * headroom).ceil() as u32;
+    scale_for(width, height, min_w, min_h)
+}
+
 /// The smallest direct decode scale that still gives at least `min_w` x `min_h` (shrink-on-load). (1, 1) when the
 /// target is not smaller than half the image: scaling then costs quality for little speed.
 pub fn scale_for(width: u32, height: u32, min_w: u32, min_h: u32) -> (u32, u32) {
@@ -199,9 +236,10 @@ pub fn decode(data: &[u8], scale: (u32, u32), keep_gray: bool) -> Result<Image> 
         } else {
             (TJPF_RGB, 3)
         };
-        let mut pixels = vec![0u8; width as usize * height as usize * channels];
+        let mut pixels = crate::pool::take(width as usize * height as usize * channels);
         let rc = unsafe { tj3Decompress8(handle, data.as_ptr(), data.len(), pixels.as_mut_ptr(), (width as usize * channels) as c_int, format) };
         if rc != 0 {
+            crate::pool::give(pixels);
             return Err(error_text(handle));
         }
         let icc = {
@@ -216,7 +254,9 @@ pub fn decode(data: &[u8], scale: (u32, u32), keep_gray: bool) -> Result<Image> 
         };
         let (pixels, channels, icc) = if cmyk {
             // A CMYK profile does not describe RGB pixels: it is dropped with the conversion.
-            (cmyk_to_rgb(&pixels), 3, None)
+            let rgb = cmyk_to_rgb(&pixels);
+            crate::pool::give(pixels);
+            (rgb, 3, None)
         } else {
             (pixels, channels as u32, icc)
         };
@@ -234,6 +274,132 @@ fn cmyk_to_rgb(cmyk: &[u8]) -> Vec<u8> {
         }
     }
     rgb
+}
+
+/// Re-encodes a JPEG at a new quality without leaving the YUV domain: the same size and chroma subsampling, no color
+/// conversion either way (faster, and nothing is lost to it). None when the JPEG is not 8-bit YCbCr or gray (RGB-coded,
+/// CMYK, 12-bit): those take the RGB path. The ICC profile comes along; other markers are the caller's.
+pub fn transcode(data: &[u8], quality: u8, optimize: bool, progressive: bool) -> Result<Option<Vec<u8>>> {
+    let (yuv, width, height, subsamp, icc) = match with_handle(false, |handle| {
+        if unsafe { tj3DecompressHeader(handle, data.as_ptr(), data.len()) } != 0 {
+            return Err(error_text(handle));
+        }
+        unsafe { tj3Set(handle, TJPARAM_STOPONWARNING, 1) };
+        let get = |param| unsafe { tj3Get(handle, param) };
+        let (colorspace, precision, subsamp) = (get(TJPARAM_COLORSPACE), get(TJPARAM_PRECISION), get(TJPARAM_SUBSAMP));
+        if !(colorspace == TJCS_YCBCR || colorspace == TJCS_GRAY) || precision != 8 || subsamp < 0 {
+            return Ok(None);
+        }
+        if unsafe { tj3SetScalingFactor(handle, TjScalingFactor { num: 1, denom: 1 }) } != 0 {
+            return Err(error_text(handle));
+        }
+        let (width, height) = (get(TJPARAM_JPEGWIDTH), get(TJPARAM_JPEGHEIGHT));
+        let size = unsafe { tj3YUVBufSize(width, 1, height, subsamp) };
+        if size == 0 || width <= 0 || height <= 0 {
+            return Ok(None);
+        }
+        let mut yuv = crate::pool::take(size);
+        if unsafe { tj3DecompressToYUV8(handle, data.as_ptr(), data.len(), yuv.as_mut_ptr(), 1) } != 0 {
+            crate::pool::give(yuv);
+            return Err(error_text(handle));
+        }
+        let icc = {
+            let (mut buffer, mut len) = (null_mut(), 0usize);
+            if unsafe { tj3GetICCProfile(handle, &mut buffer, &mut len) } == 0 && !buffer.is_null() && len > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(buffer, len) }.to_vec();
+                unsafe { tj3Free(buffer.cast()) };
+                Some(bytes)
+            } else {
+                None
+            }
+        };
+        Ok(Some((yuv, width, height, subsamp, icc)))
+    })? {
+        Some(parts) => parts,
+        None => return Ok(None),
+    };
+    let result = with_handle(true, |handle| {
+        let set = |param, value| unsafe { tj3Set(handle, param, value) };
+        set(TJPARAM_QUALITY, quality.clamp(1, 100) as c_int);
+        set(TJPARAM_SUBSAMP, subsamp);
+        set(TJPARAM_PROGRESSIVE, progressive as c_int);
+        set(TJPARAM_OPTIMIZE, (optimize || progressive) as c_int);
+        let mut icc_copy = icc.clone();
+        let (icc_ptr, icc_len) = icc_copy.as_mut().map_or((null_mut(), 0), |v| (v.as_mut_ptr(), v.len()));
+        unsafe { tj3SetICCProfile(handle, icc_ptr, icc_len) };
+        let result = compress_into_pool(handle, width, height, subsamp, icc_len, |out, size| unsafe {
+            tj3CompressFromYUV8(handle, yuv.as_ptr(), width, 1, height, out, size)
+        });
+        unsafe { tj3SetICCProfile(handle, null_mut(), 0) };
+        result.map(Some)
+    });
+    crate::pool::give(yuv);
+    result
+}
+
+/// A JPEG decoded to its Y, Cb and Cr planes (full range, as JPEG stores them), rows packed. Gray JPEGs have empty
+/// chroma planes.
+pub struct Planes {
+    pub width: u32,
+    pub height: u32,
+    pub planes: [(Vec<u8>, u32, u32); 3],
+    pub icc: Option<Vec<u8>>,
+}
+
+/// Decodes to YUV planes at `scale` (shrink-on-load). None for JPEGs that are not 8-bit YCbCr or gray.
+pub fn decode_planes(data: &[u8], scale: (u32, u32)) -> Result<Option<Planes>> {
+    with_handle(false, |handle| {
+        if unsafe { tj3DecompressHeader(handle, data.as_ptr(), data.len()) } != 0 {
+            return Err(error_text(handle));
+        }
+        unsafe { tj3Set(handle, TJPARAM_STOPONWARNING, 1) };
+        let get = |param| unsafe { tj3Get(handle, param) };
+        let (colorspace, precision, subsamp) = (get(TJPARAM_COLORSPACE), get(TJPARAM_PRECISION), get(TJPARAM_SUBSAMP));
+        if !(colorspace == TJCS_YCBCR || colorspace == TJCS_GRAY) || precision != 8 || subsamp < 0 {
+            return Ok(None);
+        }
+        if unsafe { tj3SetScalingFactor(handle, TjScalingFactor { num: scale.0 as c_int, denom: scale.1 as c_int }) } != 0 {
+            return Err(error_text(handle));
+        }
+        let width = scaled(get(TJPARAM_JPEGWIDTH).max(0) as u32, scale) as c_int;
+        let height = scaled(get(TJPARAM_JPEGHEIGHT).max(0) as u32, scale) as c_int;
+        if width <= 0 || height <= 0 {
+            return Ok(None);
+        }
+        let count = if subsamp == TJSAMP_GRAY { 1 } else { 3 };
+        let mut planes: [(Vec<u8>, u32, u32); 3] = Default::default();
+        let mut pointers = [null_mut::<c_uchar>(); 3];
+        let mut strides = [0 as c_int; 3];
+        for c in 0..count {
+            let (w, h) = unsafe { (tj3YUVPlaneWidth(c as c_int, width, subsamp), tj3YUVPlaneHeight(c as c_int, height, subsamp)) };
+            if w <= 0 || h <= 0 {
+                return Ok(None);
+            }
+            let mut buffer = crate::pool::take(w as usize * h as usize);
+            pointers[c] = buffer.as_mut_ptr();
+            strides[c] = w;
+            planes[c] = (std::mem::take(&mut buffer), w as u32, h as u32);
+            // The Vec moved into `planes` keeps its heap buffer: the pointer stays valid.
+        }
+        let rc = unsafe { tj3DecompressToYUVPlanes8(handle, data.as_ptr(), data.len(), pointers.as_mut_ptr(), strides.as_mut_ptr()) };
+        if rc != 0 {
+            for (buffer, _, _) in planes {
+                crate::pool::give(buffer);
+            }
+            return Err(error_text(handle));
+        }
+        let icc = {
+            let (mut buffer, mut len) = (null_mut(), 0usize);
+            if unsafe { tj3GetICCProfile(handle, &mut buffer, &mut len) } == 0 && !buffer.is_null() && len > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(buffer, len) }.to_vec();
+                unsafe { tj3Free(buffer.cast()) };
+                Some(bytes)
+            } else {
+                None
+            }
+        };
+        Ok(Some(Planes { width: width as u32, height: height as u32, planes, icc }))
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,20 +427,12 @@ pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &E
         let mut icc_copy = icc.map(<[u8]>::to_vec);
         let (icc_ptr, icc_len) = icc_copy.as_mut().map_or((null_mut(), 0), |v| (v.as_mut_ptr(), v.len()));
         unsafe { tj3SetICCProfile(handle, icc_ptr, icc_len) };
-        let (mut out, mut size) = (null_mut(), 0usize);
-        let rc = unsafe {
-            tj3Compress8(handle, pixels.as_ptr(), width as c_int, (width * channels) as c_int, height as c_int, format, &mut out, &mut size)
-        };
+        let subsamp = if channels == 1 { TJSAMP_GRAY } else { options.subsampling };
+        let result = compress_into_pool(handle, width as c_int, height as c_int, subsamp, icc_len, |out, size| unsafe {
+            tj3Compress8(handle, pixels.as_ptr(), width as c_int, (width * channels) as c_int, height as c_int, format, out, size)
+        });
         // The profile stays set on the handle: clear it for the next file.
         unsafe { tj3SetICCProfile(handle, null_mut(), 0) };
-        if rc != 0 {
-            if !out.is_null() {
-                unsafe { tj3Free(out.cast()) };
-            }
-            return Err(error_text(handle));
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(out, size) }.to_vec();
-        unsafe { tj3Free(out.cast()) };
-        Ok(bytes)
+        result
     })
 }

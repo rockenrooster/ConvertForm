@@ -52,6 +52,7 @@ Video:
   --preset balanced|compatible|smallest|gpu|fast1080|web|remux
   --codec h264|h265|av1|vp9|copy    --accel cpu|nvidia|amd|intel
   --container mp4|mkv|webm|mov      --crf <q>     --speed <0-6>    --max <W>x<H>
+  --ten-bit | --eight-bit           (10-bit: H.265, AV1, VP9; no banding, keeps HDR)
   --jobs <n>              simultaneous encodes (default: from the cores)
 ";
 
@@ -223,7 +224,14 @@ fn convert(args: &[String]) -> Result<i32, String> {
                 aud.mp3_vbr = false;
             }
             "--vorbis-q" => aud.vorbis_quality = number(value(args, &mut i, arg)?, arg)?,
-            "--flac-level" => aud.flac_level = number::<u8>(value(args, &mut i, arg)?, arg)?.min(12),
+            "--flac-level" => {
+                // Asking for a level on the command line chooses it (Settings' switch in the window).
+                aud.flac_level = number::<u8>(value(args, &mut i, arg)?, arg)?.min(12);
+                aud.flac_custom_level = true;
+                if aud.flac_level > cf_core::audio::DEFAULT_FLAC_LEVEL {
+                    eprintln!("Note: FLAC levels above 5 can make files some car stereos and other hardware players cannot play.");
+                }
+            }
             "--rate" => aud.sample_rate = number(value(args, &mut i, arg)?, arg)?,
             "--bits" => aud.bit_depth = number(value(args, &mut i, arg)?, arg)?,
             "--channels" => {
@@ -296,6 +304,8 @@ fn convert(args: &[String]) -> Result<i32, String> {
                 settings.video.options.max_height = h;
             }
             "--jobs" => settings.video.options.parallel = number(value(args, &mut i, arg)?, arg)?,
+            "--ten-bit" => settings.video.options.ten_bit = true,
+            "--eight-bit" => settings.video.options.ten_bit = false,
             flag if flag.starts_with("--") => return Err(format!("Unknown option {flag} (see ConvertForm.exe --help)")),
             path => inputs.push(PathBuf::from(path)),
         }
@@ -337,15 +347,21 @@ fn convert(args: &[String]) -> Result<i32, String> {
             println!("{}: {} {}", kind.label(), mine.len(), kind.noun(mine.len()));
         }
         let started = Instant::now();
+        // The runner wakes this thread the moment the batch ends (no polling delay in the timing).
+        let done = std::sync::Arc::new(AtomicBool::new(false));
         let runner = {
-            let shared = shared.clone();
-            let settings = settings.clone();
-            std::thread::spawn(move || engine::run(kind, &shared, &settings))
+            let (shared, settings, done) = (shared.clone(), settings.clone(), done.clone());
+            let main = std::thread::current();
+            std::thread::spawn(move || {
+                engine::run(kind, &shared, &settings);
+                done.store(true, Ordering::Release);
+                main.unpark();
+            })
         };
         let mut last = Instant::now();
-        while !runner.is_finished() {
-            std::thread::sleep(Duration::from_millis(100));
-            if !quiet && last.elapsed() >= Duration::from_secs(1) {
+        while !done.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(250));
+            if !quiet && !done.load(Ordering::Acquire) && last.elapsed() >= Duration::from_secs(1) {
                 last = Instant::now();
                 print!("\r  {:5.1}%  {}/{}   ", shared.progress() * 100.0, shared.finished_count(), shared.total());
                 use std::io::Write;

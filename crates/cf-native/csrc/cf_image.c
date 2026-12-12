@@ -284,6 +284,80 @@ int cf_webp_encode(const uint8_t *pixels, uint32_t width, uint32_t height, uint3
     return 0;
 }
 
+int cf_webp_encode_yuv420(const uint8_t *y, const uint8_t *u, const uint8_t *v, uint32_t width, uint32_t height, uint32_t y_stride,
+                          uint32_t uv_stride, const CfWebpOptions *options, const CfMeta *meta, uint8_t **out, size_t *out_size, char *err,
+                          size_t errlen) {
+    *out = NULL;
+    *out_size = 0;
+    if (width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION) {
+        set_err(err, errlen, "WebP pictures are at most 16383 x 16383 pixels.%s", NULL);
+        return -1;
+    }
+    WebPConfig config;
+    if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, options->quality)) return -1;
+    config.method = options->method < 0 ? 0 : (options->method > 6 ? 6 : options->method);
+    config.thread_level = options->threads ? 1 : 0;
+    config.alpha_quality = options->alpha_quality;
+    if (!WebPValidateConfig(&config)) return -1;
+    WebPPicture picture;
+    if (!WebPPictureInit(&picture)) return -1;
+    picture.width = (int)width;
+    picture.height = (int)height;
+    picture.use_argb = 0;
+    picture.colorspace = WEBP_YUV420;
+    /* The planes are the caller's: the encoder only reads them. */
+    picture.y = (uint8_t *)y;
+    picture.u = (uint8_t *)u;
+    picture.v = (uint8_t *)v;
+    picture.y_stride = (int)y_stride;
+    picture.uv_stride = (int)uv_stride;
+    WebPMemoryWriter writer;
+    WebPMemoryWriterInit(&writer);
+    picture.writer = webp_writer;
+    picture.custom_ptr = &writer;
+    int ok = WebPEncode(&config, &picture);
+    WebPEncodingError error = picture.error_code;
+    /* Not WebPPictureFree: the planes do not belong to the picture. */
+    if (!ok) {
+        WebPMemoryWriterClear(&writer);
+        set_err(err, errlen, "WebP: %s.", webp_error_text(error));
+        return -1;
+    }
+    int has_meta = meta && ((meta->icc && meta->icc_size) || (meta->exif && meta->exif_size) || (meta->xmp && meta->xmp_size));
+    if (!has_meta) {
+        *out = writer.mem;
+        *out_size = writer.size;
+        return 0;
+    }
+    WebPMux *mux = WebPMuxNew();
+    WebPData image = {writer.mem, writer.size};
+    int status = mux ? WebPMuxSetImage(mux, &image, 1) : WEBP_MUX_MEMORY_ERROR;
+    if (status == WEBP_MUX_OK && meta->icc && meta->icc_size) {
+        WebPData chunk = {meta->icc, meta->icc_size};
+        status = WebPMuxSetChunk(mux, "ICCP", &chunk, 1);
+    }
+    if (status == WEBP_MUX_OK && meta->exif && meta->exif_size) {
+        WebPData chunk = {meta->exif, meta->exif_size};
+        status = WebPMuxSetChunk(mux, "EXIF", &chunk, 1);
+    }
+    if (status == WEBP_MUX_OK && meta->xmp && meta->xmp_size) {
+        WebPData chunk = {meta->xmp, meta->xmp_size};
+        status = WebPMuxSetChunk(mux, "XMP ", &chunk, 1);
+    }
+    WebPData assembled = {NULL, 0};
+    if (status == WEBP_MUX_OK) status = WebPMuxAssemble(mux, &assembled);
+    if (mux) WebPMuxDelete(mux);
+    WebPMemoryWriterClear(&writer);
+    if (status != WEBP_MUX_OK || !assembled.bytes) {
+        WebPDataClear(&assembled);
+        set_err(err, errlen, "WebP: the metadata could not be written.%s", NULL);
+        return -1;
+    }
+    *out = (uint8_t *)assembled.bytes;
+    *out_size = assembled.size;
+    return 0;
+}
+
 /* ------------------------------------------------------------------------------------------------------- HEIF */
 
 static INIT_ONCE heif_once = INIT_ONCE_STATIC_INIT;

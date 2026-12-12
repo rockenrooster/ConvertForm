@@ -1,0 +1,178 @@
+"""ConvertForm against the programs it replaces, on the same PC, inputs and settings.
+
+Each case runs the original and ConvertForm alternately (original, ConvertForm, original, ...) so both see the same
+machine conditions, each into an empty output folder, and reports the median wall time of the whole batch.
+
+  python tools/bench/bench.py --only images|audio|video --runs 3 --out results.json [--quality]
+
+With --quality, each image case's outputs from both programs are also scored against the source (quality.py).
+
+Originals:
+  - Resizer3: tools/bench/Resizer3Bench (its ConversionPipeline.cs with its own worker threading)
+  - AudioConverter: tools/bench/AudioConverterBench (its FFmpegConverter.cs with its own producer/consumers)
+  - VidCoder: HandBrakeCLI, VidCoder's encoding engine, one file at a time (VidCoder's default)
+Paths come from environment variables (see CONFIG below); by default everything is under %TEMP%\convertform-bench:
+corpus\jpeg24 (24-MP JPEGs), corpus\heic, corpus\png, corpus\songs (FLAC), corpus\smallwav, corpus\video1080, and the
+originals' builds under bench\ and handbrake\."""
+import argparse
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import quality  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRATCH = Path(os.environ.get("BENCH_SCRATCH", Path(tempfile.gettempdir()) / "convertform-bench"))
+CONFIG = {
+    "convertform": os.environ.get("BENCH_CONVERTFORM", str(ROOT / "target" / "release" / "ConvertForm.exe")),
+    "resizer3": os.environ.get("BENCH_RESIZER3", str(SCRATCH / "bench" / "resizer3" / "Resizer3Bench.exe")),
+    "audioconverter": os.environ.get("BENCH_AUDIOCONVERTER", str(SCRATCH / "bench" / "audioconverter" / "AudioConverterBench.exe")),
+    "handbrake": os.environ.get("BENCH_HANDBRAKE", str(SCRATCH / "handbrake" / "cli" / "HandBrakeCLI.exe")),
+    "jpeg24": os.environ.get("BENCH_JPEG24", str(SCRATCH / "corpus" / "jpeg24")),
+    "heic": os.environ.get("BENCH_HEIC", str(SCRATCH / "corpus" / "heic")),
+    "png": os.environ.get("BENCH_PNG", str(SCRATCH / "corpus" / "png")),
+    "songs": os.environ.get("BENCH_SONGS", str(SCRATCH / "corpus" / "songs")),
+    "smallwav": os.environ.get("BENCH_SMALLWAV", str(SCRATCH / "corpus" / "smallwav")),
+    "video": os.environ.get("BENCH_VIDEO", str(SCRATCH / "corpus" / "video1080")),
+}
+OUT = SCRATCH / "bench-out"
+
+
+def run(cmd, out_dir):
+    shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    seconds = time.perf_counter() - start
+    if proc.returncode not in (0, 1):
+        print("   FAILED:", " ".join(map(str, cmd))[:300], "\n", proc.stdout[-800:], proc.stderr[-800:], file=sys.stderr)
+    files = [p for p in out_dir.rglob("*") if p.is_file()]
+    return seconds, len(files), sum(p.stat().st_size for p in files), proc
+
+
+def cf(inputs, *options):
+    return [CONFIG["convertform"], "convert", *inputs, "--defaults", "--quiet", "--existing", "replace", "--layout", "flat", *options]
+
+
+def image_cases():
+    j, h, p = CONFIG["jpeg24"], CONFIG["heic"], CONFIG["png"]
+    r3 = lambda src, *a: [CONFIG["resizer3"], src, "{out}", *map(str, a)]
+    return [
+        # name, original command, ConvertForm command; "{out}" is the output folder.
+        ("JPEG to JPEG q90, same size (120 x 24 MP)", r3(j, "jpg", 90, 100, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "jpg", "--quality", "90"), j),
+        ("JPEG to JPEG q85, fit 1080p (120 x 24 MP)", r3(j, "jpg", 85, 100, 1920, 1080, 2, 6), cf([j], "--out", "{out}", "--image-format", "jpg", "--quality", "85", "--fit", "1920x1080")), j),
+        ("JPEG to WebP q85, fit 4K, effort 2 (Resizer3's Optimized)", r3(j, "webp", 85, 100, 3840, 2160, 2, 6), cf([j], "--out", "{out}", "--image-format", "webp", "--quality", "85", "--fit", "3840x2160", "--webp-effort", "2")), j),
+        ("JPEG to PNG, 50%, level 6", r3(j, "png", 85, 50, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "png", "--percent", "50", "--png-level", "6")), j),
+        ("PNG to WebP q85, effort 2 (40 x 6 MP)", r3(p, "webp", 85, 100, 0, 0, 2, 6), cf([p], "--out", "{out}", "--image-format", "webp", "--quality", "85", "--webp-effort", "2"), p),
+        ("HEIC to JPEG q90 (24 x 12 MP)", r3(h, "jpg", 90, 100, 0, 0, 2, 6), cf([h], "--out", "{out}", "--image-format", "jpg", "--quality", "90"), None),
+        ("JPEG to TIFF, 25%", r3(j, "tiff", 85, 25, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "tiff", "--percent", "25")), j),
+        ("JPEG to GIF, 25%", r3(j, "gif", 85, 25, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "gif", "--percent", "25")), j),
+        ("JPEG to BMP, 25%", r3(j, "bmp", 85, 25, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "bmp", "--percent", "25")), j),
+        ("JPEG to ICO", r3(j, "ico", 85, 100, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "ico")), j),
+    ]
+
+
+def audio_cases():
+    s, w = CONFIG["songs"], CONFIG["smallwav"]
+    ac = lambda src, fmt, kbps, bits: [CONFIG["audioconverter"], src, "{out}", fmt, str(kbps), str(bits)]
+    return [
+        ("FLAC songs to MP3 320 kbps", ac(s, "mp3", 320, 16), cf([s], "--out", "{out}", "--audio-format", "mp3", "--bitrate", "320")),
+        ("FLAC songs to AAC 256 kbps", ac(s, "aac", 256, 16), cf([s], "--out", "{out}", "--audio-format", "aac", "--bitrate", "256")),
+        ("FLAC songs to Opus 128 kbps", ac(s, "opus", 128, 16), cf([s], "--out", "{out}", "--audio-format", "opus", "--bitrate", "128")),
+        ("FLAC songs to Ogg Vorbis", ac(s, "ogg", 192, 16), cf([s], "--out", "{out}", "--audio-format", "ogg", "--vorbis-q", "6")),
+        ("FLAC songs to FLAC (re-encoded)", ac(s, "flac", 128, 16), cf([s], "--out", "{out}", "--audio-format", "flac", "--bits", "16", "--no-copy")),
+        ("FLAC songs to WAV 16-bit", ac(s, "wav", 128, 16), cf([s], "--out", "{out}", "--audio-format", "wav", "--bits", "16")),
+        ("400 short WAVs to MP3 320 kbps", ac(w, "mp3", 320, 16), cf([w], "--out", "{out}", "--audio-format", "mp3", "--bitrate", "320")),
+    ]
+
+
+def handbrake_batch(preset, folder):
+    """VidCoder's default: one encode at a time, each file in turn."""
+    files = sorted(Path(folder).glob("*.mp4"))
+    return [sys.executable, __file__, "--handbrake-batch", preset, folder, "{out}"], files
+
+
+def video_cases():
+    v = CONFIG["video"]
+    hb = lambda preset: [sys.executable, os.path.abspath(__file__), "--handbrake-batch", preset, v, "{out}"]
+    return [
+        ("6 clips, HandBrake's Fast 1080p30 (H.264)", hb("Fast 1080p30"), cf([v], "--out", "{out}", "--preset", "fast1080")),
+        ("6 clips, H.265 MKV 1080p30", hb("H.265 MKV 1080p30"), cf([v], "--out", "{out}", "--preset", "fast1080", "--codec", "h265", "--crf", "22", "--speed", "2", "--container", "mkv")),
+        ("6 clips, AV1 MKV 1080p30", hb("AV1 MKV 1080p30"), cf([v], "--out", "{out}", "--preset", "fast1080", "--codec", "av1", "--crf", "30", "--speed", "2", "--container", "mkv")),
+    ]
+
+
+def handbrake_batch_main(preset, folder, out):
+    for clip in sorted(Path(folder).glob("*.mp4")):
+        target = Path(out) / (clip.stem + (".mkv" if "MKV" in preset else ".mp4"))
+        subprocess.run([CONFIG["handbrake"], "-i", str(clip), "-o", str(target), "--preset", preset], capture_output=True)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--handbrake-batch":
+        handbrake_batch_main(sys.argv[2], sys.argv[3], sys.argv[4])
+        return
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--only", choices=["images", "audio", "video"], action="append")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--case", help="only cases whose name contains this")
+    parser.add_argument("--out", default=str(SCRATCH / "bench-results.json"))
+    parser.add_argument("--quality", action="store_true", help="score image outputs against the sources")
+    args = parser.parse_args()
+    groups = args.only or ["images", "audio", "video"]
+    cases = []
+    if "images" in groups:
+        cases += [("Images", "Resizer3", *c) for c in image_cases()]
+    if "audio" in groups:
+        cases += [("Audio", "AudioConverter", *c, None) for c in audio_cases()]
+    if "video" in groups:
+        cases += [("Video", "VidCoder (HandBrake engine)", *c, None) for c in video_cases()]
+    if args.case:
+        cases = [c for c in cases if args.case.lower() in c[2].lower()]
+    results = []
+    for group, original, name, original_cmd, ours_cmd, source in cases:
+        times = {"original": [], "convertform": []}
+        sizes = {}
+        for run_index in range(args.runs):
+            for who, cmd in (("original", original_cmd), ("convertform", ours_cmd)):
+                out_dir = OUT / who
+                command = [str(part).replace("{out}", str(out_dir)) for part in cmd]
+                seconds, count, size, proc = run(command, out_dir)
+                times[who].append(seconds)
+                sizes[who] = (count, size)
+        o, c = statistics.median(times["original"]), statistics.median(times["convertform"])
+        result = {
+            "group": group,
+            "case": name,
+            "original": original,
+            "original_s": round(o, 3),
+            "convertform_s": round(c, 3),
+            "speedup": round(o / c, 2) if c > 0 else None,
+            "original_runs": [round(t, 3) for t in times["original"]],
+            "convertform_runs": [round(t, 3) for t in times["convertform"]],
+            "original_files": sizes["original"][0],
+            "convertform_files": sizes["convertform"][0],
+            "original_mb": round(sizes["original"][1] / 1048576, 1),
+            "convertform_mb": round(sizes["convertform"][1] / 1048576, 1),
+        }
+        if args.quality and source:
+            result["quality"] = quality.evaluate(source, {"original": OUT / "original", "convertform": OUT / "convertform"})
+        results.append(result)
+        print(f"{group:6} {name:60} {original}: {o:7.2f} s  ConvertForm: {c:7.2f} s  x{result['speedup']}  "
+              f"files {result['original_files']}/{result['convertform_files']}  MB {result['original_mb']}/{result['convertform_mb']}", flush=True)
+        for who, q in (result.get("quality") or {}).items():
+            if q:
+                print(f"         {who:12} SSIM {q['ssim']:.4f}  PSNR {q['psnr_linear']:.2f} dB  blur PSNR {q['blur_psnr']:.2f}  sharpness {q['sharpness'] * 100:.0f}%", flush=True)
+        Path(args.out).write_text(json.dumps(results, indent=2))
+    shutil.rmtree(OUT, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
