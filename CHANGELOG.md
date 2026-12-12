@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.0 (2026-12-12)
+
 - First release: images, audio and video converted in batches by one small program with no runtime to install.
 - Images: JPEG, PNG, WebP, HEIC/HEIF, AVIF, JPEG XL, TIFF, GIF, BMP, ICO, TGA, QOI and PNM in; JPEG, WebP, JPEG XL,
   PNG, TIFF, BMP, GIF and multi-size ICO out. Resize by percentage, to fit a box, by the longest side, width or
@@ -22,3 +24,4 @@ Notes for each version, newest first. The app shows the notes of the versions af
 - FLAC files are made at level 5, the standard every player handles; another level can be chosen in Settings, after a
   warning that levels above 5 do not play on some car stereos.
 - Updates: signed releases on GitHub, checked at start (Settings can turn it off), installed with one click.
+
