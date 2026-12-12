@@ -117,13 +117,15 @@ pub fn run(kind: Kind, shared: &Arc<Shared>, settings: &Settings) {
             // A decoded picture is up to about 8 times its file (JPEG), with the resize and output buffers beside it.
             let largest = shared.jobs.iter().map(|j| j.input.size).max().unwrap_or(0);
             let per_file = largest.saturating_mul(8).clamp(32 << 20, 1536 << 20);
-            let workers = if settings.threads == 0 { batch::auto_workers(shared.total(), cpus, per_file) } else { settings.workers() };
+            let sizes: Vec<u64> = shared.jobs.iter().map(|j| j.input.size).collect();
+            let workers = if settings.threads == 0 { batch::auto_workers(&sizes, cpus, per_file) } else { settings.workers() };
             let run = RunOptions { workers, keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
             batch::run_in_pool(shared, run, &|job, temp, ctx| image_file(job, temp, &options, ctx));
         }
         Kind::Audio => {
             let options = settings.audio.options.clone();
-            let workers = if settings.threads == 0 { batch::auto_workers(shared.total(), cpus, 96 << 20) } else { settings.workers() };
+            let sizes: Vec<u64> = shared.jobs.iter().map(|j| j.input.size).collect();
+            let workers = if settings.threads == 0 { batch::auto_workers(&sizes, cpus, 96 << 20) } else { settings.workers() };
             let run = RunOptions { workers, keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
             batch::run(shared, run, &|job, temp, ctx| audio::convert_file(job, temp, &options, ctx));
         }

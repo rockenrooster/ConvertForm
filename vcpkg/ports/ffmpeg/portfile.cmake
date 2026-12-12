@@ -18,6 +18,7 @@ vcpkg_from_github(
         0044-fix-vulkan-debug-callback-abi.patch
         0045-use-prebuilt-bin2c.patch
         0046-fix-msvc-detection.patch
+        0100-cf-lpc-autocorr-sse2-intrinsics.patch # ConvertForm: SIMD FLAC LPC analysis without inline asm (MSVC)
 )
 
 if(SOURCE_PATH MATCHES " ")

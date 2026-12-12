@@ -1,0 +1,68 @@
+diff --git a/libavcodec/x86/lpc_init.c b/libavcodec/x86/lpc_init.c
+index f2fca53..9a9e0a8 100644
+--- a/libavcodec/x86/lpc_init.c
++++ b/libavcodec/x86/lpc_init.c
+@@ -103,6 +103,53 @@ static void lpc_compute_autocorr_sse2(const double *data, ptrdiff_t len, int lag
+ 
+ #endif /* HAVE_SSE2_INLINE */
+ 
++#if !HAVE_SSE2_INLINE && HAVE_INTRINSICS_SSE2 && ARCH_X86_64
++#include <emmintrin.h>
++
++/* lpc_compute_autocorr_sse2 above for compilers without GNU inline assembly (MSVC): the same loads, products and
++ * sums in the same order, with SSE2 intrinsics instead of inline assembly. */
++static inline double hsum_pd(__m128d s)
++{
++    return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
++}
++
++static void lpc_compute_autocorr_sse2_intrinsics(const double *data, ptrdiff_t len, int lag, double *autoc)
++{
++    int j;
++
++    if ((uintptr_t)data & 15)
++        data++;
++
++    for (j = 0; j < lag; j += 2) {
++        const double *a = data + len, *b = data + len - j;
++        ptrdiff_t i = -len;
++        if (j == lag - 2) {
++            __m128d s0 = _mm_set_sd(1.0), s1 = _mm_set_sd(1.0), s2 = _mm_set_sd(1.0);
++            do {
++                __m128d x = _mm_load_pd(a + i);
++                s1 = _mm_add_pd(s1, _mm_mul_pd(x, _mm_loadu_pd(b + i - 1)));
++                s0 = _mm_add_pd(s0, _mm_mul_pd(x, _mm_load_pd(b + i)));
++                s2 = _mm_add_pd(s2, _mm_mul_pd(x, _mm_load_pd(b + i - 2)));
++                i += 2;
++            } while (i < 0);
++            autoc[j]     = hsum_pd(s0);
++            autoc[j + 1] = hsum_pd(s1);
++            autoc[j + 2] = hsum_pd(s2);
++        } else {
++            __m128d s0 = _mm_set_sd(1.0), s1 = _mm_set_sd(1.0);
++            do {
++                __m128d x = _mm_load_pd(a + i);
++                s1 = _mm_add_pd(s1, _mm_mul_pd(x, _mm_loadu_pd(b + i - 1)));
++                s0 = _mm_add_pd(s0, _mm_mul_pd(x, _mm_load_pd(b + i)));
++                i += 2;
++            } while (i < 0);
++            autoc[j]     = hsum_pd(s0);
++            autoc[j + 1] = hsum_pd(s1);
++        }
++    }
++}
++#endif
++
+ av_cold void ff_lpc_init_x86(LPCContext *c)
+ {
+     int cpu_flags = av_get_cpu_flags();
+@@ -110,6 +157,9 @@ av_cold void ff_lpc_init_x86(LPCContext *c)
+ #if HAVE_SSE2_INLINE
+     if (INLINE_SSE2_SLOW(cpu_flags))
+         c->lpc_compute_autocorr = lpc_compute_autocorr_sse2;
++#elif HAVE_INTRINSICS_SSE2 && ARCH_X86_64
++    if (cpu_flags & (AV_CPU_FLAG_SSE2 | AV_CPU_FLAG_SSE2SLOW))
++        c->lpc_compute_autocorr = lpc_compute_autocorr_sse2_intrinsics;
+ #endif
+ 
+     if (EXTERNAL_SSE2(cpu_flags))
