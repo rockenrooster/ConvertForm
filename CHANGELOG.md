@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.1
+
 - The update window shows what is new in the update (it said the notes could not be read).
 - Video: "Fast 1080p" is H.264 level 4.0 with that level's bitrate cap, as in HandBrake, so players rated for the
   level play the files. AV1 uses SVT-AV1's own tuning, as HandBrake does: smaller files at the same quality setting.
