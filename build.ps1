@@ -109,6 +109,11 @@ if ($Deps -or !(Test-Path (Join-Path $installed "share\ffmpeg\fftools-src\source
     # vcpkg's MSYS2 tools contain hard links: keep its downloads on a volume that has them (C:), whatever drive the
     # repository is on.
     if (!$env:VCPKG_DOWNLOADS) { $env:VCPKG_DOWNLOADS = Join-Path $env:LOCALAPPDATA "vcpkg\downloads" }
+    # FFmpeg compiles with clang (in cl mode) when there is one: see vcpkg\ports\ffmpeg\portfile.cmake. The path stays
+    # in a file the repository does not track.
+    $clangFile = Join-Path $root "local-clang.txt"
+    $clang = if ($env:CONVERTFORM_CLANG) { $env:CONVERTFORM_CLANG } else { (Get-Command clang.exe -ErrorAction SilentlyContinue).Source }
+    if ($clang -and $env:CONVERTFORM_NO_CLANG -ne "1") { [IO.File]::WriteAllText($clangFile, $clang) } else { Remove-Item $clangFile -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS | Out-Null
     Push-Location $root
     # Build trees and packages inside the repository: the overlay triplet (vcpkg\triplets) trims this folder from

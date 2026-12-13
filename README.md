@@ -76,14 +76,14 @@ with the output quality checked as well ([every case, the method and the caveats
 | 120 24-MP JPEGs to 1080p JPEG | Resizer3 2.98 s | **2.17 s** (1.37x) |
 | 120 24-MP JPEGs to PNG at 50% | Resizer3 12.35 s | **5.69 s** (2.17x) |
 | 24 HEIC photos to JPEG | Resizer3 cannot | **1.89 s** |
-| 400 short WAVs to MP3 | AudioConverter 11.52 s | **2.12 s** (5.44x) |
-| 40 songs to Opus | AudioConverter 4.20 s | **3.91 s** (1.08x) |
+| 400 short WAVs to MP3 | AudioConverter 7.90 s | **2.80 s** (2.83x) |
+| 40 songs to AAC | AudioConverter 14.24 s | **8.88 s** (1.60x) |
+| 40 songs to FLAC | AudioConverter 1.92 s | **1.64 s** (1.17x) |
 | 6 clips to H.265 10-bit (HandBrake's H.265 MKV 1080p30) | HandBrake 154.7 s | **109.2 s** (1.42x) |
 | 6 clips to AV1 (HandBrake's AV1 MKV 2160p60 4K) | HandBrake 154.8 s | **119.9 s** (1.29x) |
 
 The pictures and videos it writes score as well as the originals' or better (SSIM and PSNR against the source), and
-its audio decodes to the same samples or the same SNR. Not faster yet: FLAC output (0.84x: FFmpeg's FLAC encoder
-built with MSVC), and MP3, AAC and WAV, where the same encoder or the disk does all the work in both (the same time).
+its audio decodes to the same samples or the same SNR. Every case measured is faster than the original.
 
 ## Install
 
@@ -120,7 +120,8 @@ ConvertForm.exe convert --help
 
 Requirements: Windows 10 or 11 x64, Visual Studio 2022 or later with the C++ tools, Rust (the version in
 `rust-toolchain.toml`), [vcpkg](https://github.com/microsoft/vcpkg) (`VCPKG_ROOT`), PowerShell 7, and
-[Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
+[Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer. Optional but faster: clang on `PATH` (LLVM or
+llvm-mingw), which then compiles FFmpeg (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ```powershell
 .\build.ps1 -Deps      # first time: builds FFmpeg and the codecs with vcpkg (about 30 minutes), then the app

@@ -31,7 +31,7 @@ each takes for a whole batch, and how good the files it writes are.
 
 ## Results
 
-ConvertForm 0.1.0.1, Resizer3 3.1.6.14, AudioConverter 2.0.0, HandBrakeCLI 1.11.2. Times are whole batches; "Faster" is the original's time divided by ConvertForm's.
+ConvertForm 0.1.0.1 (audio: 0.1.0.2), Resizer3 3.1.6.14, AudioConverter 2.0.0, HandBrakeCLI 1.11.2. Times are whole batches; "Faster" is the original's time divided by ConvertForm's.
 
 ### Images: Resizer3
 
@@ -64,18 +64,23 @@ better):
 
 ### Audio: AudioConverter
 
-40 FLAC songs (48 kHz, 16-bit, 3 to 6 minutes) and 400 short WAVs, median of 3 (FLAC and WAV output: median of 7,
-15 s apart, as they write 1 to 1.6 GB in about a second and the runs otherwise wait on each other's disk writes):
+ConvertForm 0.1.0.2, whose FFmpeg is compiled with clang. 40 FLAC songs (the 29 tracks of a music folder as 48 kHz
+16-bit FLAC, 11 of them twice; 3 to 6 minutes) and 400 WAVs of 5 s, made by `tools/bench/corpus.py audio <folder>`;
+median of 3 (FLAC output: median of 5, 10 s apart; WAV output: median of 7, 15 s apart, as they write 1 to 1.4 GB and
+the runs otherwise wait on each other's disk writes):
 
 | Batch | AudioConverter | ConvertForm | Faster | Quality |
 |---|---:|---:|---:|---|
-| FLAC songs to MP3 320 kbps | 7.20 s | 7.24 s | 1.00x | the same files (decode to the same samples) |
-| FLAC songs to AAC 256 kbps | 14.80 s | 14.61 s | **1.01x** | same SNR (28.1 dB) |
-| FLAC songs to Opus 128 kbps | 4.20 s | 3.91 s | **1.08x** | same SNR (19.4 dB) |
-| FLAC songs to Ogg Vorbis (ConvertForm q6, AudioConverter 192 kbps) | 6.07 s | 5.72 s | **1.06x** | same SNR (23.1 dB), same size |
-| FLAC songs to FLAC | 1.43 s | 1.71 s | 0.84x | both sample-exact |
-| FLAC songs to WAV 16-bit | 1.32 s | 1.35 s | 0.98x | both sample-exact |
-| 400 short WAVs to MP3 320 kbps | 11.52 s | 2.12 s | **5.44x** | the same files |
+| FLAC songs to MP3 320 kbps | 8.25 s | 6.96 s | **1.19x** | the same files (decode to the same samples) |
+| FLAC songs to AAC 256 kbps | 14.24 s | 8.88 s | **1.60x** | same SNR (20.8 dB) |
+| FLAC songs to Opus 128 kbps | 5.11 s | 3.29 s | **1.55x** | same SNR (17.2 dB) |
+| FLAC songs to Ogg Vorbis (ConvertForm q6, AudioConverter 192 kbps) | 7.46 s | 5.78 s | **1.29x** | same SNR (22.3 dB), same size |
+| FLAC songs to FLAC | 1.92 s | 1.64 s | **1.17x** | both sample-exact |
+| FLAC songs to WAV 16-bit | 13.44 s | 11.85 s | **1.13x** | both sample-exact |
+| 400 short WAVs to MP3 320 kbps | 7.90 s | 2.80 s | **2.83x** | the same files |
+
+WAV output waits on the disk in both: during these runs backup software was reading the new files, so they took
+6 to 15 s instead of about 1.3 s; ConvertForm was faster in 6 of the 7 alternating pairs.
 
 ### Video: VidCoder (HandBrake)
 
@@ -92,14 +97,13 @@ HandBrake's preset includes its decomb filter, which took 52 of these 600 grainy
 blended them: part of why its files are smaller and further from the source. ConvertForm deinterlaces only video
 marked as interlaced.
 
-### Where it is not faster yet
+### How FFmpeg is built
 
-- **FLAC output** is 16% slower: FFmpeg's FLAC encoder, built with MSVC as ConvertForm's FFmpeg is, runs slower than
-  the GCC build AudioConverter uses (about 0.45 s against 0.35 s per song at level 5). Its LPC analysis, which MSVC
-  builds ran without SIMD, now has it (10% faster); the rest of the gap is the same at every level, so it lies in
-  code all levels share (probably the checksum and the bit writing).
-- **MP3 and AAC** take as long as AudioConverter: the same encoders do all the work at full CPU in both.
-- **WAV output** waits on the disk in both.
+FFmpeg's C compiles with clang (in MSVC mode, so the objects link into the MSVC-built program) whenever the build
+machine has clang (`build.ps1` finds it; `vcpkg/ports/ffmpeg/portfile.cmake` uses it). Clang takes FFmpeg's GNU
+inline assembly, which MSVC cannot (the FLAC encoder's LPC analysis, the CABAC and bit-reading helpers), and optimizes
+its C as GCC does: with MSVC, FLAC output was 16% slower than AudioConverter's GCC-built FFmpeg, and MP3 and AAC were
+no faster.
 
 ## The PC
 

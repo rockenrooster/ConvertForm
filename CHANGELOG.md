@@ -4,6 +4,10 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- Faster audio, and faster video decoding: FFmpeg is now compiled with clang, which runs its hand-written assembly
+  and optimizes it better. Against AudioConverter: AAC 1.6x, Opus 1.55x, Vorbis 1.3x, MP3 1.2x and FLAC 1.17x as
+  fast (FLAC was slower before).
+
 ## 0.1.0.1
 
 - The update window shows what is new in the update (it said the notes could not be read).

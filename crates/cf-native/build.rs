@@ -137,6 +137,30 @@ fn build_fftools(installed: &Path) {
     for object in &objects {
         build.object(object);
     }
+    // FFmpeg compiled with clang (vcpkg/ports/ffmpeg/portfile.cmake) has GNU inline assembly on in its config.h,
+    // which MSVC cannot compile: the ffmpeg program's own sources (no hot code) get a copy of config.h with it off,
+    // found before the original. It only selects how inline helpers are written, never a structure's layout.
+    let config = fs::read_to_string(root.join("config.h")).expect("fftools-src/config.h");
+    if config.contains("#define HAVE_INLINE_ASM 1") {
+        let dir = out.join("msvc-config");
+        fs::create_dir_all(&dir).expect("create the MSVC config.h folder");
+        let patched: Vec<String> = config
+            .lines()
+            .map(|line| match line.strip_prefix("#define ").and_then(|rest| rest.strip_suffix(" 1")) {
+                Some(name)
+                    if name.starts_with("HAVE_")
+                        && (name.ends_with("_INLINE")
+                            || name.starts_with("HAVE_INLINE_ASM")
+                            || matches!(name, "HAVE_XMM_CLOBBERS" | "HAVE_EBP_AVAILABLE" | "HAVE_EBX_AVAILABLE" | "HAVE_MM_EMPTY")) =>
+                {
+                    format!("#define {name} 0")
+                }
+                _ => line.to_string(),
+            })
+            .collect();
+        fs::write(dir.join("config.h"), patched.join("\n") + "\n").expect("write the MSVC config.h");
+        build.include(&dir);
+    }
     build
         .files(&sources)
         .include(&root)

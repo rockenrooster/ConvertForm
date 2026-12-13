@@ -88,6 +88,29 @@ if(VCPKG_DETECTED_CMAKE_C_COMPILER)
     list(APPEND prog_env "${CC_path}")
 endif()
 
+# ConvertForm: FFmpeg's C compiles with clang in cl mode when build.ps1 found one (local-clang.txt at the repository's
+# root, not tracked): clang takes FFmpeg's GNU inline assembly (FLAC's LPC analysis, CABAC decoding, ...) that MSVC
+# cannot, and optimizes C as GCC does. The objects are MSVC-compatible; without the file, MSVC compiles everything.
+set(cf_clang_file "${CMAKE_CURRENT_LIST_DIR}/../../../local-clang.txt")
+if(VCPKG_DETECTED_MSVC AND EXISTS "${cf_clang_file}")
+    file(STRINGS "${cf_clang_file}" cf_clang LIMIT_COUNT 1)
+    file(TO_CMAKE_PATH "${cf_clang}" cf_clang)
+    if(EXISTS "${cf_clang}")
+        set(cf_wrap "${CURRENT_BUILDTREES_DIR}/clang-cl-wrapper")
+        file(MAKE_DIRECTORY "${cf_wrap}")
+        # MSVC objects and headers whatever the clang build's own defaults (llvm-mingw's target MinGW).
+        file(WRITE "${cf_wrap}/clang-cl" "#!/bin/sh\nexec \"${cf_clang}\" --driver-mode=cl --no-default-config --target=x86_64-pc-windows-msvc \"$@\"\n")
+        string(REPLACE " --cc=${CC_filename}" " --cc=clang-cl" OPTIONS "${OPTIONS}")
+        set(ENV{CC} "clang-cl")
+        list(APPEND prog_env "${cf_wrap}")
+        # clang's way of writing __FILE__ without this PC's folders.
+        foreach(cf_var VCPKG_COMBINED_C_FLAGS_RELEASE VCPKG_COMBINED_C_FLAGS_DEBUG)
+            string(REGEX REPLACE "[-/]d1trimfile:([^ ]+)" "/clang:-ffile-prefix-map=\\1=" ${cf_var} "${${cf_var}}")
+        endforeach()
+        message(STATUS "ConvertForm: compiling FFmpeg with clang (${cf_clang})")
+    endif()
+endif()
+
 if(VCPKG_DETECTED_CMAKE_CXX_COMPILER)
     get_filename_component(CXX_path "${VCPKG_DETECTED_CMAKE_CXX_COMPILER}" DIRECTORY)
     get_filename_component(CXX_filename "${VCPKG_DETECTED_CMAKE_CXX_COMPILER}" NAME)
