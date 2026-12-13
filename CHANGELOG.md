@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.4
+
 - Video, graphics-card encoders: about 3 times faster, smaller files and sharper pictures. Decoding on the graphics
   card is now off by default (the pictures came back to the processor for the filters: 2.8 times slower, and it cost
   quality), and predicted pictures use HandBrake's quality steps. Against HandBrake's AMD VCN presets: H.265 2.8x,
