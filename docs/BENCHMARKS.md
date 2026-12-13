@@ -46,14 +46,15 @@ ConvertForm 0.1.0.3. Speed, on 120 24-MP JPEGs of noise (20 MB each) and 40 6-MP
 | JPEG to WebP q85, fit 4K, effort 2 | 6.13 s | 5.72 s | **1.07x** | 429 / 432 MB |
 | JPEG to PNG, 50%, level 6 | 11.11 s | 5.46 s | **2.03x** | 1769 / 1787 MB |
 | PNG to WebP q85, effort 2 | 1.96 s | 1.76 s | **1.11x** | 171 / 171 MB |
-| HEIC to JPEG q90 (24 12-MP phone photos; 0.1.0.1) | fails every file | 1.89 s | only ConvertForm converts them | - / 336 MB |
+| HEIC to JPEG q90 (24 12-MP HEICs) | fails every file | 1.89 s | only ConvertForm converts them | - / 336 MB |
 | JPEG to TIFF, 25% | 1.84 s | 1.49 s | **1.24x** | 515 / 515 MB |
 | JPEG to GIF, 25% | 2.81 s | 1.75 s | **1.61x** | 205 / 232 MB |
 | JPEG to BMP, 25% | 5.92 s | 1.53 s | **3.86x** | 515 / 515 MB |
 | JPEG to ICO | 1.96 s | 1.10 s | **1.78x** | 31 / 13 MB |
 
-The HEIC row is from ConvertForm 0.1.0.1 (its HEIC path has not changed since): nothing on the benchmark PC writes
-HEIC, so the photos are not in the corpus recipe.
+Resizer3's libvips reads HEIF but has no HEVC decoder ("heif: Unsupported feature: Unsupported codec"), so it fails
+every HEIC photo; ConvertForm decodes them with libheif and libde265. The HEICs (12-MP photo-like pictures written by
+Windows' own HEIF encoder) are copied into corpus\heic by hand.
 
 Quality, on 8 real 12-MP photos (SSIM of the luma and PSNR against the source resized in linear light; higher is
 better):
@@ -130,7 +131,11 @@ MPEG-2) added as one folder, each tab converted twice in one session with the de
 | Video (H.265) | 24 | 41.0 / 41.9 s | 276 / 290 MB | 276 / 289 MB | 59 ms |
 
 Every file was converted in both rounds and no temporary file was left; memory settled after each batch and did not
-grow from one round to the next; the window answered UI Automation within 59 ms while it worked. Sampled outputs
+grow from one round to the next; the window answered UI Automation within 59 ms while it worked.
+
+At scale, the same script on 20,000 small JPEGs (640x480, in 20 folders) added as one folder and converted twice:
+122.6 s and 82.1 s, all 20,000 outputs each time, peak memory 298 and 328 MB, settled at 289 MB, the window answering
+within 66 ms with all 20,000 files in its list. Sampled outputs
 decode. Also checked: file and folder names in Cyrillic, Japanese and emoji 480 characters deep; 21 damaged, truncated
 or empty files (each reported, the rest of the batch unharmed; a truncated FLAC or MKV converts what is readable, with
 a note); command-line output piped into a reader that stops early.

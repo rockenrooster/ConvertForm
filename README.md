@@ -68,6 +68,8 @@ WMA.
   <img src="docs/images/images-done.png" width="860" alt="A finished batch of twelve photos converted to WebP, with each file's new size and the batch's speed">
 </p>
 
+Every setting, its default and the reason for it: [docs/OPTIONS.md](docs/OPTIONS.md).
+
 ## Speed
 
 ConvertForm is built for big batches:

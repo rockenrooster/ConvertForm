@@ -11,7 +11,7 @@ audio, with ConvertForm's own ffmpeg (CONVERTFORM_FFMPEG=1):
 images, random noise (the worst case for every decoder and encoder; numpy and Pillow):
   corpus\jpeg24: 120 JPEGs of 6000x4000 (quality 90).
   corpus\png: 40 PNGs of 3000x2000.
-  HEIC pictures (corpus\heic) cannot be made here: copy phone photos there.
+  HEIC pictures (corpus\heic) are not made here (Pillow has no HEIF writer): copy 12-MP HEICs there.
 video, with an ffmpeg on PATH (its lavfi test sources; ConvertForm's ffmpeg has none):
   corpus\video1080: 6 clips of 20 s, 1080p30, heavy grain, H.264 at about 97 Mbit/s, AAC stereo.
 soak (tools\gui-soak.ps1), from corpus\smallwav and an ffmpeg on PATH: 1500 JPEGs and 300 PNGs of 1.1 to 6 MP, the

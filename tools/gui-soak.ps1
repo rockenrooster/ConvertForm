@@ -57,7 +57,10 @@ Start-Sleep -Seconds 3
 $failures = 0
 foreach ($round in 1..$Rounds) {
     foreach ($tab in @(@{ Name = "Images"; Noun = "image" }, @{ Name = "Audio"; Noun = "audio file" }, @{ Name = "Video"; Noun = "video" })) {
-        [void](Invoke-Element (Named $window "^$($tab.Name)(\s+\d+)?$" "Button"))
+        $tabButton = Named $window "^$($tab.Name)(\s+\d+)?$" "Button"
+        # A tab the folder gave no files is left out.
+        if (-not $tabButton -or $tabButton.Current.Name -notmatch "\d") { continue }
+        [void](Invoke-Element $tabButton)
         Start-Sleep -Milliseconds 500
         $convert = Named $window "^Convert (\d+) $($tab.Noun)" "Button"
         if (-not $convert) { Write-Host "FAIL round $round $($tab.Name): no Convert button"; $failures++; continue }
