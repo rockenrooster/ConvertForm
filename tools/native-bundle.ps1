@@ -27,12 +27,17 @@ Copy-Item (Join-Path $installed "lib\pkgconfig") (Join-Path $dest "lib") -Recurs
 New-Item -ItemType Directory -Force (Join-Path $dest "share\ffmpeg") | Out-Null
 Copy-Item (Join-Path $installed "share\ffmpeg\fftools-src") (Join-Path $dest "share\ffmpeg") -Recurse
 
-# Static libraries without debug sections (llvm-objcopy handles COFF archives); about a tenth of the size.
+# Static libraries and objects without debug sections (llvm-objcopy handles COFF archives); about a tenth of the
+# size, and no build tool's location (clang's debug information names the compiler's path).
 $objcopy = (Get-Command llvm-objcopy.exe -ErrorAction SilentlyContinue).Source
 if (!$objcopy) { throw "llvm-objcopy.exe is needed on PATH (LLVM or llvm-mingw)." }
 foreach ($lib in Get-ChildItem (Join-Path $installed "lib") -Filter *.lib) {
     & $objcopy --strip-debug $lib.FullName (Join-Path $dest "lib\$($lib.Name)")
     if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed on $($lib.Name)" }
+}
+foreach ($object in Get-ChildItem (Join-Path $dest "share\ffmpeg\fftools-src") -Recurse -Filter *.o) {
+    & $objcopy --strip-debug $object.FullName
+    if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed on $($object.Name)" }
 }
 
 # Published as it is: nothing in it may name this PC's user folder.
