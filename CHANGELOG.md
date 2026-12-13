@@ -10,6 +10,7 @@ Notes for each version, newest first. The app shows the notes of the versions af
 - Video, Advanced: rotate, mirror, sharpen, black and white, and a range that cuts each file from one time to another.
   Command line: --rotate, --flip, --sharpen, --grayscale, --start and --end.
 - Video: phone videos filmed upright are no longer squashed when the resolution is limited.
+- Command line: output piped into a program that stops reading early no longer ends the batch half-way.
 
 ## 0.1.0.1
 

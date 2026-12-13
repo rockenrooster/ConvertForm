@@ -3,6 +3,27 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Printing never panics here: output piped into a reader that stops early (`| Select-Object -First 5`) closes the
+// pipe, and std's macros would then panic and end a batch half-way. These shadow them in every module below.
+macro_rules! println {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! print {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod app;
 mod cli;
 mod list;
