@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- Long hints wrap in the settings column, which no longer widens to its maximum and loses its margin (its width
+  starts at the default once after this update).
 - Video: batches of phone videos filmed upright run as many encodes at once as landscape ones (about 12% faster
   here).
 

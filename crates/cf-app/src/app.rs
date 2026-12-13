@@ -830,7 +830,9 @@ impl eframe::App for App {
 
         egui::Panel::top("header").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| self.header(ui));
         egui::Panel::bottom("footer").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 4))).show(ui, |ui| self.footer(ui));
-        egui::Panel::right("settings")
+        // "settings-column", not "settings": hints that did not wrap (0.1.0.2 and before) pushed the remembered width to
+        // the maximum, so the new id starts everyone at the default once.
+        egui::Panel::right("settings-column")
             .resizable(true)
             .default_size(380.0)
             .size_range(320.0..=560.0)

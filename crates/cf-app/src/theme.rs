@@ -131,7 +131,8 @@ pub fn section(ui: &mut egui::Ui, text: &str) {
 
 /// Quiet explanatory text.
 pub fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(SMALL).color(QUIET));
+    // Wrapped even in a grid row (where text would otherwise widen the settings column past its edge).
+    ui.add(egui::Label::new(egui::RichText::new(text).size(SMALL).color(QUIET)).wrap());
 }
 
 /// The big call-to-action button in a tab's accent colour, with clear hover and pressed states.
