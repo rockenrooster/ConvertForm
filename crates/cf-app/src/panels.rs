@@ -8,7 +8,11 @@ use cf_core::image::{Filter, ImageOptions, Metadata, OutputFormat, Resize, Subsa
 use cf_core::input::Kind;
 use cf_core::plan::{Existing, Layout};
 use cf_core::settings::{Destination, Settings};
-use cf_core::video::{self, Accel, AudioCodecChoice, AudioTracks, Container, Crop, Deinterlace, Denoise, FrameRate, Mixdown, Preset, RateControl, Subtitles, VideoCodec, VideoOptions};
+use cf_core::util;
+use cf_core::video::{
+    self, Accel, AudioCodecChoice, AudioTracks, Container, Crop, Deinterlace, Denoise, FrameRate, Mixdown, Preset, RateControl, Rotate, Sharpen, Subtitles, VideoCodec,
+    VideoOptions,
+};
 
 use crate::theme;
 
@@ -29,6 +33,37 @@ fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, items:
         }
     });
     changed
+}
+
+/// The "Advanced" section of a tab. Screen readers and UI Automation can open and close it too (egui's header shows
+/// whether it is open but ignores their requests).
+fn advanced(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let header = egui::CollapsingHeader::new(RichText::new("Advanced").color(theme::QUIET)).id_salt(id).show(ui, add).header_response;
+    let open = ui.input(|i| {
+        let asks = |action| i.has_accesskit_action_request(header.id, action);
+        if asks(egui::accesskit::Action::Expand) {
+            Some(true)
+        } else if asks(egui::accesskit::Action::Collapse) {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    if let Some(open) = open {
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), header.id, false);
+        state.set_open(open);
+        state.store(ui.ctx());
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A position in a video, typed as 1:30 or 90 (seconds); 0 shows as `zero`.
+fn time_value<'a>(value: &'a mut f64, zero: &'static str) -> egui::DragValue<'a> {
+    egui::DragValue::new(value)
+        .range(0.0..=86_400.0)
+        .speed(1.0)
+        .custom_formatter(move |v, _| if v <= 0.0 { zero.to_string() } else { util::clock(v) })
+        .custom_parser(move |text| if text.trim().is_empty() || text.trim().eq_ignore_ascii_case(zero) { Some(0.0) } else { util::parse_time(text) })
 }
 
 /// A row of preset pills; returns the one clicked.
@@ -185,7 +220,7 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
         }
     });
 
-    egui::CollapsingHeader::new(RichText::new("Advanced").color(theme::QUIET)).id_salt("image-advanced").show(ui, |ui| {
+    advanced(ui, "image-advanced", |ui| {
         grid(ui, "image-advanced-grid", |ui| {
             match o.format {
                 OutputFormat::Jpeg => {
@@ -375,7 +410,7 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
         combo(ui, "audio-normalize", &mut o.normalize, &items);
         ui.end_row();
     });
-    egui::CollapsingHeader::new(RichText::new("Advanced").color(theme::QUIET)).id_salt("audio-advanced").show(ui, |ui| {
+    advanced(ui, "audio-advanced", |ui| {
         ui.checkbox(&mut o.keep_tags, "Keep tags (title, artist, album...)");
         ui.checkbox(&mut o.keep_cover, "Keep cover art");
         ui.checkbox(&mut o.smart_copy, "Copy files already in this format (no re-encoding)");
@@ -533,7 +568,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
         combo(ui, "video-subs", &mut o.subtitles, &[(Subtitles::Copy, "Keep".into()), (Subtitles::None, "Remove".into())]);
         ui.end_row();
     });
-    egui::CollapsingHeader::new(RichText::new("Advanced").color(theme::QUIET)).id_salt("video-advanced").show(ui, |ui| {
+    advanced(ui, "video-advanced", |ui| {
         grid(ui, "video-advanced-grid", |ui| {
             if o.codec != VideoCodec::Copy {
                 label(ui, "Deinterlace");
@@ -547,8 +582,34 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 label(ui, "Black bars");
                 combo(ui, "video-crop", &mut o.crop, &[(Crop::Off, "Keep".into()), (Crop::Auto, "Remove (auto-crop)".into())]);
                 ui.end_row();
+                label(ui, "Rotate");
+                let items: Vec<(Rotate, String)> = Rotate::ALL.iter().map(|r| (*r, r.label().to_string())).collect();
+                combo(ui, "video-rotate", &mut o.rotate, &items);
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut o.flip, "Mirror (flip left to right)");
+                ui.end_row();
+                label(ui, "Sharpen");
+                let items: Vec<(Sharpen, String)> = Sharpen::ALL.iter().map(|s| (*s, s.label().to_string())).collect();
+                combo(ui, "video-sharpen", &mut o.sharpen, &items);
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut o.grayscale, "Black and white");
+                ui.end_row();
                 ui.label("");
                 ui.checkbox(&mut o.hw_decode, "Decode on the graphics card");
+                ui.end_row();
+            }
+            label(ui, "Range");
+            ui.horizontal(|ui| {
+                ui.add(time_value(&mut o.start, "start")).on_hover_text("Where each file starts: 1:30, or 90 (seconds).");
+                ui.label("to");
+                ui.add(time_value(&mut o.end, "end")).on_hover_text("Where each file ends: 2:45, or 165 (seconds); 0 for its end.");
+            });
+            ui.end_row();
+            if o.start > 0.0 || o.end > 0.0 {
+                ui.label("");
+                theme::hint(ui, "Every file in the list is cut to this range.");
                 ui.end_row();
             }
             ui.label("");

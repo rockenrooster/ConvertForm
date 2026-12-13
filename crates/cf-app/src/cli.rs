@@ -55,6 +55,8 @@ Video:
   --ten-bit | --eight-bit           (10-bit: H.265, AV1, VP9; no banding, keeps HDR)
   --video-audio auto|copy|aac|opus|ac3|mp3|flac   --video-audio-bitrate <kbps>
   --encoder-params <k=v:k=v>        added to x264-params, x265-params or svtav1-params (processor encoders)
+  --rotate 90|180|270     clockwise   --flip   --sharpen off|light|medium|strong   --grayscale
+  --start <time>          --end <time>          each file's range, as 1:30 or 90 (seconds)
   --jobs <n>              simultaneous encodes (default: from the cores)
 ";
 
@@ -321,6 +323,37 @@ fn convert(args: &[String]) -> Result<i32, String> {
             }
             "--video-audio-bitrate" => settings.video.options.audio_bitrate = number(value(args, &mut i, arg)?, arg)?,
             "--encoder-params" => settings.video.options.encoder_params = value(args, &mut i, arg)?.to_string(),
+            "--rotate" => {
+                use cf_core::video::Rotate;
+                settings.video.options.rotate = match value(args, &mut i, arg)? {
+                    "0" => Rotate::None,
+                    "90" => Rotate::Right,
+                    "180" => Rotate::Half,
+                    "270" | "-90" => Rotate::Left,
+                    other => return Err(format!("--rotate: use 90, 180 or 270, not '{other}'")),
+                }
+            }
+            "--flip" => settings.video.options.flip = true,
+            "--sharpen" => {
+                use cf_core::video::Sharpen;
+                settings.video.options.sharpen = match value(args, &mut i, arg)? {
+                    "off" => Sharpen::Off,
+                    "light" => Sharpen::Light,
+                    "medium" => Sharpen::Medium,
+                    "strong" => Sharpen::Strong,
+                    other => return Err(format!("--sharpen: unknown '{other}'")),
+                }
+            }
+            "--grayscale" => settings.video.options.grayscale = true,
+            "--start" | "--end" => {
+                let text = value(args, &mut i, arg)?;
+                let seconds = cf_core::util::parse_time(text).ok_or_else(|| format!("{arg}: '{text}' is not a time (1:30, or 90 seconds)"))?;
+                if arg == "--start" {
+                    settings.video.options.start = seconds;
+                } else {
+                    settings.video.options.end = seconds;
+                }
+            }
             "--ten-bit" => settings.video.options.ten_bit = true,
             "--eight-bit" => settings.video.options.ten_bit = false,
             flag if flag.starts_with("--") => return Err(format!("Unknown option {flag} (see ConvertForm.exe --help)")),

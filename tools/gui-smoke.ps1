@@ -59,7 +59,8 @@ function Click($element, [string]$What) {
     $pattern = $null
     if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke(); return $true }
     if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { $pattern.Toggle(); return $true }
-    Check $false "clickable $What"
+    if ($element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) { $pattern.Expand(); return $true }
+    Check $false "clickable $What ($($element.Current.ControlType.ProgrammaticName))"
     return $false
 }
 
@@ -142,6 +143,16 @@ try {
         $made = @(Get-ChildItem $folder -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*.cftmp.*" -and $_.Length -gt 0 })
         Check ($made.Count -eq $n) "$($tab.Name): $($made.Count) output files in $folder"
     }
+
+    # Video, Advanced (the Video tab is open): a picture setting is listed and saved as it changes.
+    [void](Click (Find-Named $window "^Advanced$" 5) "Video's Advanced")
+    $mirror = Find-Named $window "^Mirror \(flip left to right\)$" 5
+    Check ($null -ne $mirror -and (Toggle-State $mirror) -eq "Off") "Video, Advanced: Mirror is listed, off"
+    [void](Click $mirror "Mirror")
+    Start-Sleep -Milliseconds 1500
+    $saved = Get-Content (Join-Path $data "settings.json") -Raw | ConvertFrom-Json
+    Check ($saved.video.options.flip -eq $true) "Video, Advanced: Mirror is saved when turned on"
+    [void](Click $mirror "Mirror")
 
     # Settings: the FLAC level is chosen only after the warning.
     [void](Click (Find-Named $window "^$Gear$" 5 "Button") "Settings")

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::{Ctx, Job, Outcome};
 use crate::media::{MediaInfo, Stream};
 use crate::win::Priority;
-use crate::{Error, Result, media};
+use crate::{Error, Result, media, util};
 
 /// The environment variable that makes ConvertForm.exe run as the ffmpeg program.
 pub const WORKER_ENV: &str = "CONVERTFORM_FFMPEG";
@@ -213,6 +213,73 @@ impl Denoise {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum Rotate {
+    #[default]
+    None,
+    Right,
+    Half,
+    Left,
+}
+
+impl Rotate {
+    pub const ALL: [Rotate; 4] = [Rotate::None, Rotate::Right, Rotate::Half, Rotate::Left];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Rotate::None => "None",
+            Rotate::Right => "90° clockwise",
+            Rotate::Half => "180°",
+            Rotate::Left => "90° counter-clockwise",
+        }
+    }
+
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            Rotate::None => None,
+            Rotate::Right => Some("transpose=clock"),
+            Rotate::Half => Some("hflip,vflip"),
+            Rotate::Left => Some("transpose=cclock"),
+        }
+    }
+
+    fn quarter_turn(self) -> bool {
+        matches!(self, Rotate::Right | Rotate::Left)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum Sharpen {
+    #[default]
+    Off,
+    Light,
+    Medium,
+    Strong,
+}
+
+impl Sharpen {
+    pub const ALL: [Sharpen; 4] = [Sharpen::Off, Sharpen::Light, Sharpen::Medium, Sharpen::Strong];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sharpen::Off => "Off",
+            Sharpen::Light => "Light",
+            Sharpen::Medium => "Medium",
+            Sharpen::Strong => "Strong",
+        }
+    }
+
+    /// Unsharp masking of the brightness only, at the output size.
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            Sharpen::Off => None,
+            Sharpen::Light => Some("unsharp=5:5:0.4"),
+            Sharpen::Medium => Some("unsharp=5:5:0.8"),
+            Sharpen::Strong => Some("unsharp=5:5:1.2"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum Crop {
     #[default]
     Off,
@@ -317,6 +384,15 @@ pub struct VideoOptions {
     pub deinterlace: Deinterlace,
     pub denoise: Denoise,
     pub crop: Crop,
+    pub rotate: Rotate,
+    /// Mirrored left to right.
+    pub flip: bool,
+    pub sharpen: Sharpen,
+    /// Black and white.
+    pub grayscale: bool,
+    /// The part of every file converted, in seconds from its start: from `start` to `end` (0: to its end).
+    pub start: f64,
+    pub end: f64,
     pub audio_tracks: AudioTracks,
     pub audio_codec: AudioCodecChoice,
     /// kbps per stereo track (more channels get proportionally more).
@@ -410,6 +486,12 @@ impl Preset {
             deinterlace: Deinterlace::Auto,
             denoise: Denoise::Off,
             crop: Crop::Off,
+            rotate: Rotate::None,
+            flip: false,
+            sharpen: Sharpen::Off,
+            grayscale: false,
+            start: 0.0,
+            end: 0.0,
             audio_tracks: AudioTracks::All,
             audio_codec: AudioCodecChoice::Auto,
             audio_bitrate: 192,
@@ -640,7 +722,27 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     if options.hw_decode && reencode {
         push(&mut a, &["-hwaccel", "auto"]);
     }
+    // The range: a seek before opening (fast, and exact when re-encoding), a length after.
+    let full = info.duration.max(0.0);
+    let start = options.start.max(0.0);
+    if full > 0.0 && start >= full {
+        return Err(Error::msg(format!("The range starts at {}, after the end of the file ({}).", util::clock(start), util::clock(full))));
+    }
+    if options.end > 0.0 && options.end <= start {
+        return Err(Error::msg("The range ends before it starts."));
+    }
+    let stop = match (options.end > 0.0, full > 0.0) {
+        (true, true) => options.end.min(full),
+        (true, false) => options.end,
+        (false, _) => full,
+    };
+    if start > 0.0 {
+        push(&mut a, &["-ss", &format!("{start:.3}")]);
+    }
     push(&mut a, &["-i", &input.to_string_lossy()]);
+    if options.end > 0.0 {
+        push(&mut a, &["-t", &format!("{:.3}", options.end - start)]);
+    }
 
     // Streams: video first, then audio, then subtitles.
     let mut maps: Vec<String> = Vec::new();
@@ -686,14 +788,30 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             if let Some(f) = options.denoise.filter() {
                 filters.push(f.into());
             }
-            let (src_w, src_h) = match crop {
+            // The frames as the filters get them: ffmpeg turns a picture upright first when the file says it is
+            // rotated (phone videos), and the crop is measured on the upright picture.
+            let upright = ((v.rotation / 90.0).round() as i64).rem_euclid(4) % 2 == 1;
+            let (mut frame_w, mut frame_h) = match crop {
                 Some((w, h, _, _)) => (w, h),
+                None if upright => (v.height, v.width),
                 None => (v.width, v.height),
             };
-            let sar = if v.sar > 0.0 { v.sar } else { 1.0 };
-            let display_w = (src_w as f64 * sar).round() as u32;
-            let (out_w, out_h) = even_fit(display_w, src_h, options.max_width, options.max_height);
-            if out_w != src_w || out_h != src_h || (sar - 1.0).abs() > 0.01 {
+            let mut sar = if v.sar > 0.0 { v.sar } else { 1.0 };
+            if upright {
+                sar = 1.0 / sar;
+            }
+            if let Some(f) = options.rotate.filter() {
+                filters.push(f.into());
+            }
+            if options.flip {
+                filters.push("hflip".into());
+            }
+            if options.rotate.quarter_turn() {
+                (frame_w, frame_h, sar) = (frame_h, frame_w, 1.0 / sar);
+            }
+            let display_w = (frame_w as f64 * sar).round() as u32;
+            let (out_w, out_h) = even_fit(display_w, frame_h, options.max_width, options.max_height);
+            if out_w != frame_w || out_h != frame_h || (sar - 1.0).abs() > 0.01 {
                 filters.push(format!("scale={out_w}:{out_h}:flags=lanczos"));
                 filters.push("setsar=1".into());
             }
@@ -701,6 +819,12 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
                 && v.fps > limit as f64 + 0.5
             {
                 filters.push(format!("fps={limit}"));
+            }
+            if let Some(f) = options.sharpen.filter() {
+                filters.push(f.into());
+            }
+            if options.grayscale {
+                filters.push("hue=s=0".into());
             }
             let ten_bit = options.ten_bit && codec != VideoCodec::H264;
             let pix = match (options.accel, ten_bit) {
@@ -935,7 +1059,7 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     } else {
         a.push(output.to_string_lossy().into_owned());
     }
-    Ok(Plan { args: a, second_pass, duration: info.duration.max(0.0), notes })
+    Ok(Plan { args: a, second_pass, duration: (stop - start).max(0.0), notes })
 }
 
 /// Splits extra options like a command line ("-x265-params \"a=1:b=2\"" -> two items).
@@ -1016,8 +1140,10 @@ pub fn detect_crop(input: &Path, info: &MediaInfo, priority: Priority) -> Option
     let right = boxes.iter().map(|b| b.2 + b.0).max()?;
     let bottom = boxes.iter().map(|b| b.3 + b.1).max()?;
     let (w, h) = ((right - left) & !1, (bottom - top) & !1);
-    // Ignore crops of a few pixels (encoder padding, not bars).
-    if video.width.saturating_sub(w) < 8 && video.height.saturating_sub(h) < 8 {
+    // Ignore crops of a few pixels (encoder padding, not bars). The samples are of the upright picture.
+    let upright = ((video.rotation / 90.0).round() as i64).rem_euclid(4) % 2 == 1;
+    let (full_w, full_h) = if upright { (video.height, video.width) } else { (video.width, video.height) };
+    if full_w.saturating_sub(w) < 8 && full_h.saturating_sub(h) < 8 {
         return None;
     }
     (w >= 64 && h >= 64).then_some((w, h, left, top))
@@ -1200,6 +1326,33 @@ mod tests {
         assert!(p.second_pass.as_ref().unwrap().join(" ").contains("-pass 2"));
         let webm = VideoOptions { container: Container::Webm, codec: VideoCodec::H264, ..Preset::Balanced.options() };
         assert!(plan(Path::new("in.mp4"), Path::new("out.webm"), &info_1080p(), &webm, None, 4).is_err());
+    }
+
+    #[test]
+    fn rotated_sources_ranges_and_picture_filters() {
+        // A 4K phone video stored landscape with a quarter turn: fitted upright, never squashed.
+        let mut info = info_1080p();
+        info.streams[0].width = 3840;
+        info.streams[0].height = 2160;
+        info.streams[0].rotation = -90.0;
+        let o = VideoOptions { max_width: 1920, max_height: 1080, ..Preset::Balanced.options() };
+        let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info, &o, None, 8).unwrap());
+        assert!(args.contains("scale=606:1080"), "{args}");
+        // Turned back by the user, mirrored, sharpened and made black and white.
+        let o = VideoOptions { rotate: Rotate::Right, flip: true, sharpen: Sharpen::Light, grayscale: true, ..o };
+        let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info, &o, None, 8).unwrap());
+        assert!(args.contains("transpose=clock,hflip,scale=1920:1080:flags=lanczos,setsar=1,unsharp=5:5:0.4,hue=s=0,format="), "{args}");
+        // A range: a seek before the input, a length after; progress counts the range only.
+        let o = VideoOptions { start: 10.0, end: 25.5, ..Preset::Balanced.options() };
+        let p = plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &o, None, 8).unwrap();
+        assert!(joined(&p).contains("-ss 10.000 -i in.mp4 -t 15.500"), "{}", joined(&p));
+        assert_eq!(p.duration, 15.5);
+        let to_end = VideoOptions { start: 50.0, ..Preset::Balanced.options() };
+        assert_eq!(plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &to_end, None, 8).unwrap().duration, 10.0);
+        let late = VideoOptions { start: 60.0, ..Preset::Balanced.options() };
+        assert!(plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &late, None, 8).is_err());
+        let backwards = VideoOptions { start: 5.0, end: 5.0, ..Preset::Balanced.options() };
+        assert!(plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &backwards, None, 8).is_err());
     }
 
     #[test]

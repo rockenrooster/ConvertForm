@@ -35,6 +35,30 @@ pub fn human_elapsed(duration: Duration) -> String {
     if duration < Duration::from_secs(60) { format!("{:.1} s", duration.as_secs_f64()) } else { human_duration(duration) }
 }
 
+/// A position in a video for people: "0:07", "1:30.5", "1:02:03".
+pub fn clock(seconds: f64) -> String {
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    let whole = human_duration(Duration::from_secs(tenths / 10));
+    if tenths % 10 == 0 { whole } else { format!("{whole}.{}", tenths % 10) }
+}
+
+/// "90", "1:30", "1:02:03.5" as seconds; None when the text is not a time.
+pub fn parse_time(text: &str) -> Option<f64> {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let mut seconds = 0.0;
+    for part in parts {
+        let value: f64 = part.trim().parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        seconds = seconds * 60.0 + value;
+    }
+    Some(seconds)
+}
+
 /// A file's extension, lower case, without the dot ("" when there is none).
 pub fn extension_lower(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
@@ -107,6 +131,20 @@ mod tests {
         assert_eq!(human_duration(Duration::from_secs(754)), "12:34");
         assert_eq!(human_duration(Duration::from_secs(3723)), "1:02:03");
         assert_eq!(human_elapsed(Duration::from_millis(4210)), "4.2 s");
+    }
+
+    #[test]
+    fn times_read_and_write() {
+        assert_eq!(parse_time("90"), Some(90.0));
+        assert_eq!(parse_time(" 1:30 "), Some(90.0));
+        assert_eq!(parse_time("1:02:03.5"), Some(3723.5));
+        assert_eq!(parse_time(""), None);
+        assert_eq!(parse_time("1:x"), None);
+        assert_eq!(parse_time("-5"), None);
+        assert_eq!(parse_time("1:2:3:4"), None);
+        assert_eq!(clock(90.0), "1:30");
+        assert_eq!(clock(7.46), "0:07.5");
+        assert_eq!(clock(59.96), "1:00");
     }
 
     #[test]

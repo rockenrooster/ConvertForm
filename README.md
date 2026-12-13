@@ -43,7 +43,8 @@ WMA.
 - H.264, H.265 (10-bit keeps HDR), AV1 (SVT-AV1) and VP9 on the processor, or the graphics card's encoder (NVIDIA
   NVENC, AMD AMF, Intel Quick Sync), found by testing them on your PC.
 - Constant quality or bitrate (two passes on the processor), speed, resolution, frame rate, deinterlacing when the
-  video is interlaced, denoising, automatic black-bar removal.
+  video is interlaced, denoising, sharpening, automatic black-bar removal, rotation and mirroring, black and white,
+  and a range (each file cut from one time to another).
 - Every audio track (copied when the container takes it, else AAC or Opus), subtitles (text converted for MP4),
   chapters and metadata kept. MP4, MKV, WebM and MOV.
 - Presets: *Balanced* (H.265), *Compatible* (H.264), *Smallest* (AV1), *Fastest* (graphics card), *Fast 1080p*

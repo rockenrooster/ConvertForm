@@ -46,8 +46,9 @@ pub struct App {
     taskbar: Option<win::Taskbar>,
     logo: Option<egui::TextureHandle>,
     last_save: Instant,
-    /// A development aid (CONVERTFORM_SCREENSHOT=file.png): the window's own picture is saved once it has settled,
-    /// then the window closes.
+    /// A development aid (CONVERTFORM_SCREENSHOT=file.png): the window's own picture is saved once it has settled
+    /// (CONVERTFORM_SCREENSHOT_FRAMES frames, 40 by default: time for UI Automation to open a section), then the window
+    /// closes.
     screenshot: Option<(PathBuf, u32)>,
     /// Dropped files and folders being read (one walk for every kind), and the tab that was showing.
     scans: Vec<(std::thread::JoinHandle<Vec<cf_core::input::InputFile>>, Kind)>,
@@ -732,11 +733,12 @@ impl App {
         let Some((path, frames)) = self.screenshot.as_mut() else { return };
         *frames += 1;
         // Wait for files being added and the window to settle, then ask for one picture; close once it is saved.
+        let at = std::env::var("CONVERTFORM_SCREENSHOT_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(40u32).max(2);
         let busy = self.tabs.iter().any(Tab::is_adding) || !self.scans.is_empty();
-        if *frames == 40 && busy {
-            *frames = 39;
+        if *frames == at && busy {
+            *frames = at - 1;
         }
-        if *frames == 40 {
+        if *frames == at {
             let path = path.clone();
             let done = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
