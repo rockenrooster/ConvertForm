@@ -4,6 +4,9 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- Video: batches of phone videos filmed upright run as many encodes at once as landscape ones (about 12% faster
+  here).
+
 ## 0.1.0.2
 
 - Faster audio, and faster video decoding: FFmpeg is now compiled with clang, which runs its hand-written assembly

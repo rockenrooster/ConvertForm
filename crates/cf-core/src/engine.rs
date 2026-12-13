@@ -133,7 +133,7 @@ pub fn run(kind: Kind, shared: &Arc<Shared>, settings: &Settings) {
             let mut options = settings.video.options.clone();
             options.priority = settings.priority;
             let job_object = win::Job::new();
-            let largest = largest_output_height(shared, &options);
+            let largest = largest_output_class(shared, &options);
             let parallel = options.parallel_jobs(largest, cpus);
             // Each encode gets an equal share of the processor.
             let run = RunOptions { workers: parallel, keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
@@ -142,18 +142,17 @@ pub fn run(kind: Kind, shared: &Arc<Shared>, settings: &Settings) {
     }
 }
 
-/// The tallest output a video batch will make (from the first files' headers: probing is fast).
-fn largest_output_height(shared: &Shared, options: &video::VideoOptions) -> u32 {
-    let mut tallest = 0;
+/// The largest output class a video batch will make, 1080 for 1080p (from the first files' headers: probing is fast).
+fn largest_output_class(shared: &Shared, options: &video::VideoOptions) -> u32 {
+    let mut largest = 0;
     for job in shared.jobs.iter().take(64) {
         if let Ok(info) = crate::media::probe(&job.input.path)
             && let Some(v) = info.video()
         {
-            let (_, h) = v.display_size();
-            let h = if options.max_height > 0 { h.min(options.max_height) } else { h };
-            tallest = tallest.max(h);
+            let (w, h) = v.display_size();
+            largest = largest.max(options.output_class(w, h));
         }
     }
-    if tallest == 0 { 1080 } else { tallest }
+    if largest == 0 { 1080 } else { largest }
 }
 

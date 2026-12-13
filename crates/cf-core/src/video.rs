@@ -638,9 +638,17 @@ impl VideoOptions {
         self.container.extension()
     }
 
+    /// The class of the picture made from a `width` x `height` one (as displayed): its shorter side once the size
+    /// limit applies, so 1080 for 1080p whether it was filmed upright or not.
+    pub fn output_class(&self, width: u32, height: u32) -> u32 {
+        let (w, h) = even_fit(width, height, self.max_width, self.max_height);
+        w.min(h)
+    }
+
     /// Simultaneous encodes for this batch: processor encoders scale to a point per file, so a 32-thread PC runs
     /// several 1080p encodes at once; graphics cards have one or two encoder engines; remuxing waits on the disk.
-    pub fn parallel_jobs(&self, largest_output_height: u32, cpu_threads: usize) -> usize {
+    /// `largest_output_class`: the batch's largest [VideoOptions::output_class].
+    pub fn parallel_jobs(&self, largest_output_class: u32, cpu_threads: usize) -> usize {
         if self.parallel > 0 {
             return self.parallel as usize;
         }
@@ -650,7 +658,7 @@ impl VideoOptions {
         if self.accel != Accel::Cpu && self.codec != VideoCodec::Vp9 {
             return 2;
         }
-        let per_job = match largest_output_height {
+        let per_job = match largest_output_class {
             0..=576 => 6,
             577..=800 => 8,
             801..=1200 => 12,
@@ -1364,6 +1372,10 @@ mod tests {
         assert_eq!(o.parallel_jobs(480, 4), 1);
         assert_eq!(VideoOptions { parallel: 3, ..o.clone() }.parallel_jobs(2160, 32), 3);
         assert_eq!(Preset::Remux.options().parallel_jobs(2160, 32), 4);
+        // An upright phone video is 1080p like a landscape one; a size limit lowers the class.
+        assert_eq!(o.output_class(1080, 1920), 1080);
+        assert_eq!(VideoOptions { max_width: 1280, max_height: 720, ..o.clone() }.output_class(3840, 2160), 720);
+        assert_eq!(VideoOptions { max_width: 1920, max_height: 1080, ..o.clone() }.output_class(2160, 3840), 606);
     }
 
     #[test]
