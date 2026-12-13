@@ -401,9 +401,10 @@ pub struct VideoOptions {
     pub subtitles: Subtitles,
     pub chapters: bool,
     pub metadata: bool,
-    /// Decoding on the graphics card. Off by default: the frames come back to the processor for the filters, which
-    /// made graphics-card encodes 2.8 times slower and processor encodes no faster on the benchmark PC. (Named
-    /// gpu_decode, not hw_decode, so settings saved with the old default on start off.)
+    /// Decoding on the graphics card, for processor encoders only. Off by default: the frames come back to the
+    /// processor for the filters, which made graphics-card encodes 2.8 times slower (and timed the driver out) and
+    /// processor encodes no faster on the benchmark PC. (Named gpu_decode, not hw_decode, so settings saved with the
+    /// old default on start off.)
     pub gpu_decode: bool,
     /// Simultaneous encodes; 0 = decided from the cores and the video size.
     pub parallel: u32,
@@ -741,7 +742,9 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     }
     let encoder = options.accel.encoder(codec).ok_or_else(|| Error::msg(format!("{} has no {} encoder.", options.accel.label(), codec.label())))?;
     let reencode = codec != VideoCodec::Copy;
-    if options.gpu_decode && reencode {
+    // Only for processor encoders: decoding and encoding on the card together ran slower, lost quality and, two
+    // at once, made the AMD driver time out twice on the benchmark PC.
+    if options.gpu_decode && reencode && options.accel == Accel::Cpu {
         push(&mut a, &["-hwaccel", "auto"]);
     }
     // The range: a seek before opening (fast, and exact when re-encoding), a length after.
@@ -1347,8 +1350,11 @@ mod tests {
         let av1 = VideoOptions { codec: VideoCodec::Av1, ..gpu.clone() };
         let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &av1, None, 4).unwrap());
         assert!(args.contains("av1_amf") && args.contains("-qp_i 120 -qp_p 128 -qp_b 136"), "{args}");
+        // Decoding on the card only feeds processor encoders: never together with the card's encoder.
         let decoded = VideoOptions { gpu_decode: true, ..gpu.clone() };
-        assert!(joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &decoded, None, 4).unwrap()).contains("-hwaccel auto"));
+        assert!(!joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &decoded, None, 4).unwrap()).contains("-hwaccel"));
+        let cpu_decoded = VideoOptions { gpu_decode: true, ..Preset::Balanced.options() };
+        assert!(joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &cpu_decoded, None, 4).unwrap()).contains("-hwaccel auto"));
         let remux = Preset::Remux.options();
         let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mkv"), &info_1080p(), &remux, None, 4).unwrap());
         assert!(args.contains("-c:v:0 copy") && args.contains("-map 0:4") && !args.contains("-hwaccel"), "{args}");

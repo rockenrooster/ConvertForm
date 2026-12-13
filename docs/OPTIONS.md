@@ -90,7 +90,7 @@ The preset is the starting point; every setting below it can then be changed.
 | Black bars (Advanced) | Keep | Auto-crop samples the video at several points and removes only bars present in every sample. |
 | Rotate, mirror, black and white (Advanced) | Off | Phone videos are already turned upright from their rotation flag. |
 | Range (Advanced) | The whole file | Each file can be cut from one time to another. |
-| Decode on the graphics card (Advanced) | Off | Pictures decoded on the card come back to the processor for the filters: graphics-card encodes ran 2.8 times slower, processor encodes no faster. For slow processors. |
+| Decode on the graphics card (Advanced) | Off | Pictures decoded on the card come back to the processor for the filters: processor encodes were no faster. For slow processors, with processor encoders only: graphics-card encodes always decode on the processor (both on the card ran 2.8 times slower, and two at once timed the AMD driver out). |
 | Keep chapters, keep metadata (Advanced) | On | |
 | At once (Advanced) | Auto | From the cores, the output size and the encoder, in full rounds; graphics cards run two. |
 | Encoder options, ffmpeg options (Advanced) | Empty | x264/x265/SVT-AV1 `key=value` parameters, or any ffmpeg output option, for what the window does not offer. |
