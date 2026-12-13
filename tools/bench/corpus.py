@@ -2,8 +2,9 @@ r"""Builds bench.py's corpora (BENCH_SCRATCH, by default %TEMP%\convertform-benc
 
   python tools/bench/corpus.py audio <music folder>
   python tools/bench/corpus.py images
-  python tools/bench/corpus.py video
+  python tools/bench/corpus.py video [clean]
   python tools/bench/corpus.py soak <folder>
+  python tools/bench/corpus.py formats
 
 audio, with ConvertForm's own ffmpeg (CONVERTFORM_FFMPEG=1):
   corpus\songs: every track as 48 kHz 16-bit FLAC (level 5), repeated under new names up to 40 files.
@@ -13,9 +14,13 @@ images, random noise (the worst case for every decoder and encoder; numpy and Pi
   corpus\png: 40 PNGs of 3000x2000.
   HEIC pictures (corpus\heic) are not made here (Pillow has no HEIF writer): copy 12-MP HEICs there.
 video, with an ffmpeg on PATH (its lavfi test sources; ConvertForm's ffmpeg has none):
-  corpus\video1080: 6 clips of 20 s, 1080p30, heavy grain, H.264 at about 97 Mbit/s, AAC stereo.
+  corpus\video1080: 6 clips of 20 s, 1080p30, heavy grain, H.264 at about 97 Mbit/s, AAC stereo;
+  corpus\video1080clean (clean): the same pictures without grain, at about 40 Mbit/s.
 soak (tools\gui-soak.ps1), from corpus\smallwav and an ffmpeg on PATH: 1500 JPEGs and 300 PNGs of 1.1 to 6 MP, the
-  400 WAVs also as FLAC and M4A, and 24 clips of 6 s in six containers and codecs."""
+  400 WAVs also as FLAC and M4A, and 24 clips of 6 s in six containers and codecs.
+formats, the other inputs (Pillow; an ffmpeg on PATH for AVIF and JPEG XL; the songs for audio):
+  corpus\formats\<png|webp|tif|bmp|gif|avif|jxl>: 40 photo-like 12-MP pictures (smooth gradients and grain, about a
+  photo's entropy) in each format; corpus\songformats\<mp3|m4a|wav|ogg|opus>: the 40 songs in each format."""
 import os
 import shutil
 import subprocess
@@ -62,16 +67,17 @@ def images():
     print(f"{len(jobs)} pictures in {Path(CONFIG['jpeg24']).parent}")
 
 
-def video():
-    folder = Path(CONFIG["video"])
+def video(clean=False):
+    # Clean: the same pictures without grain (nothing for HandBrake's comb detection to mistake for interlacing).
+    folder = Path(CONFIG["video"] + ("clean" if clean else ""))
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     sources = ["testsrc2", "mandelbrot", "gradients=speed=0.02", "smptehdbars", "testsrc2=alpha=0", "cellauto=rule=110"]
     for i, source in enumerate(sources):
         picture = f"{source}{':' if '=' in source else '='}size=1920x1080:rate=30"
-        grain = "scale=1920:1080,format=yuv420p,noise=alls=24:allf=t+u"
+        grain = "scale=1920:1080,format=yuv420p" + ("" if clean else ",noise=alls=24:allf=t+u")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", f"sine=frequency={220 * (i + 1)}:sample_rate=48000",
-                        "-t", "20", "-vf", grain, "-c:v", "libx264", "-preset", "fast", "-b:v", "97M", "-maxrate", "110M", "-bufsize", "200M",
+                        "-t", "20", "-vf", grain, "-c:v", "libx264", "-preset", "fast", "-b:v", "40M" if clean else "97M", "-maxrate", "110M", "-bufsize", "200M",
                         "-c:a", "aac", "-b:a", "192k", "-ac", "2", folder / f"clip{i + 1}.mp4"], check=True)
     print(f"{len(sources)} clips in {folder}")
 
@@ -126,6 +132,52 @@ def soak(out):
     print(sum(1 for p in out.rglob("*") if p.is_file()), "files in", out)
 
 
+def photo_like(job):
+    import numpy as np
+    from PIL import Image
+
+    folder, i = job
+    rng = np.random.default_rng(1000 + i)
+    w, h = 4000, 3000
+    # Smooth color fields (a few random gradients, blurred), then grain of a pixel or two: about a photo's entropy.
+    small = rng.integers(0, 256, (6, 8, 3)).astype(np.uint8)
+    base = np.asarray(Image.fromarray(small).resize((w, h), Image.BICUBIC), dtype=np.int16)
+    grain = rng.normal(0, 6, (h, w, 1)).astype(np.int16)
+    picture = Image.fromarray(np.clip(base + grain, 0, 255).astype(np.uint8))
+    name = f"photo {i:02d}"
+    picture.save(folder / "png" / f"{name}.png", compress_level=6)
+    picture.save(folder / "webp" / f"{name}.webp", quality=90)
+    picture.save(folder / "tif" / f"{name}.tif")
+    picture.save(folder / "bmp" / f"{name}.bmp")
+    picture.quantize(256, dither=Image.Dither.FLOYDSTEINBERG).save(folder / "gif" / f"{name}.gif")
+    png = folder / "png" / f"{name}.png"
+    for ext, args in (("avif", ["-c:v", "libaom-av1", "-still-picture", "1", "-crf", "28", "-cpu-used", "8"]),
+                      ("jxl", ["-c:v", "libjxl", "-distance", "1", "-effort", "3"])):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", png, *args, "-frames:v", "1", folder / ext / f"{name}.{ext}"], check=True)
+
+
+def formats():
+    from concurrent.futures import ProcessPoolExecutor
+
+    folder = Path(CONFIG["jpeg24"]).parent / "formats"
+    shutil.rmtree(folder, ignore_errors=True)
+    for ext in ("png", "webp", "tif", "bmp", "gif", "avif", "jxl"):
+        (folder / ext).mkdir(parents=True)
+    with ProcessPoolExecutor(8) as pool:
+        list(pool.map(photo_like, [(folder, i) for i in range(40)]))
+    songs, out = Path(CONFIG["songs"]), Path(CONFIG["songs"]).parent / "songformats"
+    shutil.rmtree(out, ignore_errors=True)
+    kinds = {"mp3": ["-c:a", "libmp3lame", "-q:a", "0"], "m4a": ["-c:a", "aac", "-b:a", "256k"], "wav": ["-c:a", "pcm_s16le"],
+             "ogg": ["-c:a", "libvorbis", "-q:a", "6"], "opus": ["-c:a", "libopus", "-b:a", "160k"]}
+    jobs = []
+    for ext, args in kinds.items():
+        (out / ext).mkdir(parents=True)
+        jobs += [("-i", song, "-map", "0:a:0", *args, out / ext / f"{song.stem}.{ext}") for song in sorted(songs.glob("*.flac"))]
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(lambda job: ffmpeg(*job), jobs))
+    print(f"{len(list(folder.rglob('*.*')))} pictures in {folder}, {len(jobs)} songs in {out}")
+
+
 def audio(music):
     tracks = sorted(p for p in Path(music).iterdir() if p.suffix.lower() in MUSIC)
     if not tracks:
@@ -150,9 +202,11 @@ if __name__ == "__main__":
         audio(sys.argv[2])
     elif len(sys.argv) == 2 and sys.argv[1] == "images":
         images()
-    elif len(sys.argv) == 2 and sys.argv[1] == "video":
-        video()
+    elif len(sys.argv) in (2, 3) and sys.argv[1] == "video":
+        video(clean=sys.argv[2:] == ["clean"])
     elif len(sys.argv) == 3 and sys.argv[1] == "soak":
         soak(sys.argv[2])
+    elif len(sys.argv) == 2 and sys.argv[1] == "formats":
+        formats()
     else:
         sys.exit(__doc__)

@@ -44,6 +44,8 @@ CONFIG = {
     "songs": os.environ.get("BENCH_SONGS", str(SCRATCH / "corpus" / "songs")),
     "smallwav": os.environ.get("BENCH_SMALLWAV", str(SCRATCH / "corpus" / "smallwav")),
     "video": os.environ.get("BENCH_VIDEO", str(SCRATCH / "corpus" / "video1080")),
+    "formats": os.environ.get("BENCH_FORMATS", str(SCRATCH / "corpus" / "formats")),
+    "songformats": os.environ.get("BENCH_SONGFORMATS", str(SCRATCH / "corpus" / "songformats")),
 }
 OUT = SCRATCH / "bench-out"
 
@@ -79,6 +81,11 @@ def image_cases():
         ("JPEG to GIF, 25%", r3(j, "gif", 85, 25, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "gif", "--percent", "25"), j),
         ("JPEG to BMP, 25%", r3(j, "bmp", 85, 25, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "bmp", "--percent", "25"), j),
         ("JPEG to ICO", r3(j, "ico", 85, 100, 0, 0, 2, 6), cf([j], "--out", "{out}", "--image-format", "ico"), j),
+    ] + [
+        # Every other input Resizer3 reads (corpus.py formats: 40 photo-like 12-MP pictures each), to JPEG q90.
+        (f"{label} to JPEG q90 (40 x 12 MP)", r3(src, "jpg", 90, 100, 0, 0, 2, 6), cf([src], "--out", "{out}", "--image-format", "jpg", "--quality", "90"), None)
+        for label, src in (("PNG", "png"), ("WebP", "webp"), ("TIFF", "tif"), ("BMP", "bmp"), ("GIF", "gif"), ("AVIF", "avif"), ("JPEG XL", "jxl"))
+        for src in [str(Path(CONFIG["formats"]) / src)]
     ]
 
 
@@ -93,6 +100,17 @@ def audio_cases():
         ("FLAC songs to FLAC (re-encoded)", ac(s, "flac", 128, 16), cf([s], "--out", "{out}", "--audio-format", "flac", "--bits", "16", "--no-copy"), s),
         ("FLAC songs to WAV 16-bit", ac(s, "wav", 128, 16), cf([s], "--out", "{out}", "--audio-format", "wav", "--bits", "16"), s),
         ("400 short WAVs to MP3 320 kbps", ac(w, "mp3", 320, 16), cf([w], "--out", "{out}", "--audio-format", "mp3", "--bitrate", "320"), w),
+    ] + [
+        # Every other input format (corpus.py formats: the 40 songs in each), each to another output.
+        (f"{label} songs to {name}", ac(src, fmt, kbps, 16), cf([src], "--out", "{out}", "--audio-format", fmt, *extra), src)
+        for label, folder, name, fmt, kbps, extra in (
+            ("MP3", "mp3", "AAC 256 kbps", "aac", 256, ["--bitrate", "256"]),
+            ("AAC (M4A)", "m4a", "MP3 320 kbps", "mp3", 320, ["--bitrate", "320"]),
+            ("WAV", "wav", "FLAC", "flac", 128, ["--bits", "16"]),
+            ("Ogg Vorbis", "ogg", "Opus 128 kbps", "opus", 128, ["--bitrate", "128"]),
+            ("Opus", "opus", "Ogg Vorbis", "ogg", 192, ["--vorbis-q", "6"]),
+        )
+        for src in [str(Path(CONFIG["songformats"]) / folder)]
     ]
 
 

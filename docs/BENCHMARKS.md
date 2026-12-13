@@ -56,6 +56,22 @@ Resizer3's libvips reads HEIF but has no HEVC decoder ("heif: Unsupported featur
 every HEIC photo; ConvertForm decodes them with libheif and libde265. The HEICs (12-MP photo-like pictures written by
 Windows' own HEIF encoder) are copied into corpus\heic by hand.
 
+ConvertForm 0.1.0.4, every other input Resizer3 reads, on 40 photo-like 12-MP pictures in each format (`corpus.py formats`: smooth
+color fields with a pixel or two of grain, about a photo's entropy), to JPEG q90, median of 3:
+
+| Batch | Resizer3 | ConvertForm | Faster | Output (Resizer3 / ConvertForm) |
+|---|---:|---:|---:|---|
+| PNG to JPEG | 1.00 s | 0.62 s | **1.63x** | 131 / 131 MB |
+| WebP to JPEG | 1.84 s | 0.87 s | **2.10x** | 126 / 126 MB |
+| TIFF to JPEG | 0.91 s | 0.63 s | **1.45x** | 131 / 131 MB |
+| BMP to JPEG | fails every file | 0.74 s | only ConvertForm converts them | - / 131 MB |
+| GIF to JPEG | 1.34 s | 1.18 s | **1.13x** | 177 / 176 MB |
+| AVIF to JPEG | 2.69 s | 0.96 s | **2.80x** | 82 / 82 MB |
+| JPEG XL to JPEG | fails every file | 1.15 s | only ConvertForm converts them | - / 131 MB |
+
+Resizer3's libvips has no loader for BMP or JPEG XL ("not in a known format"), though Resizer3's file filter accepts
+them.
+
 Quality, on 8 real 12-MP photos (SSIM of the luma and PSNR against the source resized in linear light; higher is
 better):
 
@@ -85,6 +101,17 @@ the runs otherwise wait on each other's disk writes):
 | FLAC songs to WAV 16-bit | 13.44 s | 11.85 s | **1.13x** | both sample-exact |
 | 400 short WAVs to MP3 320 kbps | 7.90 s | 2.80 s | **2.83x** | the same files |
 
+ConvertForm 0.1.0.4, every other input format, the same 40 songs in each (`corpus.py formats`), each to another output, median of 3 (WAV
+to FLAC: 10 s apart):
+
+| Batch | AudioConverter | ConvertForm | Faster | Quality |
+|---|---:|---:|---:|---|
+| MP3 songs to AAC 256 kbps | 14.28 s | 9.46 s | **1.51x** | same SNR (19.4 dB) |
+| AAC (M4A) songs to MP3 320 kbps | 7.90 s | 6.12 s | **1.29x** | same SNR (30.4 dB) |
+| WAV songs to FLAC | 1.47 s | 1.15 s | **1.28x** | both sample-exact |
+| Ogg Vorbis songs to Opus 128 kbps | 4.57 s | 3.08 s | **1.48x** | same SNR (17.4 dB) |
+| Opus songs to Ogg Vorbis | 7.57 s | 5.46 s | **1.38x** | same SNR (22.1 dB), same size |
+
 WAV output waits on the disk in both: during these runs backup software was reading the new files, so they took
 6 to 15 s instead of about 1.3 s; ConvertForm was faster in 6 of the 7 alternating pairs.
 
@@ -101,6 +128,20 @@ and extra encoder options; the graphics-card rows use the AMD Radeon RX 9070 XT 
 | AV1 MKV 2160p60 4K (SVT-AV1 10-bit preset 4, CRF 35) | 293.1 s | 238.0 s | **1.23x** | 322 / 434 MB | SSIM 0.682, 25.1 dB / **0.795, 34.1 dB** |
 | H.265 VCN 1080p (graphics card, QP 25) | 40.7 s | 14.4 s | **2.83x** | 901 / **884** MB | SSIM 0.876, 27.4 dB / **0.881, 36.3 dB** |
 | AV1 VCN 2160p 4K (graphics card, 10-bit, QP 120) | 40.4 s | 13.7 s | **2.94x** | 93 / **81** MB | SSIM 0.673, 26.7 dB / **0.677, 32.7 dB** |
+
+The same five presets on clean video (`corpus.py video clean`: the same six pictures without grain, about
+40 Mbit/s, from a still test pattern to a busy fractal), one run each:
+
+| Preset | HandBrake | ConvertForm | Faster | Output (HandBrake / ConvertForm) | Quality (HandBrake / ConvertForm) |
+|---|---:|---:|---:|---|---|
+| Fast 1080p30 (x264) | 32.6 s | 21.9 s | **1.49x** | 69 / 74 MB | SSIM 0.985, 31.7 dB / **0.997, 48.2 dB** |
+| H.265 MKV 1080p30 (x265 10-bit slow) | 96.1 s | 65.3 s | **1.47x** | 76 / **76** MB | SSIM 0.985, 33.9 dB / **0.997, 51.0 dB** |
+| AV1 MKV 2160p60 4K (SVT-AV1 10-bit preset 4) | 125.8 s | 77.9 s | **1.62x** | 59 / **54** MB | SSIM 0.985, 34.1 dB / **0.997, 52.3 dB** |
+| H.265 VCN 1080p (graphics card) | 24.1 s | 8.9 s | **2.69x** | 104 / **95** MB | SSIM 0.987, 31.9 dB / **0.998, 51.3 dB** |
+| AV1 VCN 2160p 4K (graphics card, 10-bit) | 22.5 s | 10.0 s | **2.25x** | 68 / **66** MB | SSIM 0.987, 31.5 dB / **0.994, 47.3 dB** |
+
+The graphics-card rows are on the benchmark PC's AMD card; NVIDIA and Intel encoders use the same settings and the
+same decoding default, but were not measured here.
 
 HandBrake's presets include its comb detection and decomb filter, which took 596 of these 600 grainy progressive
 frames per clip for interlaced and deinterlaced them: the main reason its files are further from the source (the
