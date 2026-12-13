@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.5
+
 - Video: graphics-card encodes always decode on the processor. "Decode on the graphics card" (off by default) now
   applies to processor encoders only: on the card together, two encodes at once made the AMD driver time out.
 
