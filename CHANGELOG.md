@@ -6,10 +6,12 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 - Video, graphics-card encoders: about 3 times faster, smaller files and sharper pictures. Decoding on the graphics
   card is now off by default (the pictures came back to the processor for the filters: 2.8 times slower, and it cost
-  quality), and predicted pictures use HandBrake's quality steps. Against HandBrake's AMD VCN presets: H.265 2.7x,
-  AV1 3.1x as fast. "Decode on the graphics card" stays in Advanced for slow processors.
+  quality), and predicted pictures use HandBrake's quality steps. Against HandBrake's AMD VCN presets: H.265 2.8x,
+  AV1 2.9x as fast. "Decode on the graphics card" stays in Advanced for slow processors.
 - Video, AV1 on the processor: more encodes at once (SVT-AV1 uses fewer threads per encode), and every batch is split
-  into full rounds (6 files run 3 and 3, not 4 and 2): 15% faster here.
+  into full rounds (6 files run 3 and 3, not 4 and 2): 10 to 15% faster here.
+- Video list: the Status column (progress bars) is always in view; at the default window size the video facts pushed
+  it past the edge.
 
 ## 0.1.0.3
 

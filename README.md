@@ -15,6 +15,10 @@
   <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-a86cff"></a>
 </p>
 
+<p align="center">
+  <img src="docs/images/video-batch.png" width="860" alt="ConvertForm converting six video clips, two at once, with the H.265 preset's settings beside the list">
+</p>
+
 ConvertForm does the work of three tools in one window: a batch image converter and resizer (it replaces
 [Resizer3](https://github.com/rockenrooster/Resizer3)), a batch audio converter (it replaces
 [AudioConverter](https://github.com/rockenrooster/AudioConverter)) and a video converter in the spirit of VidCoder and
@@ -54,10 +58,15 @@ WMA.
 - Uses every core: images and audio one file per thread; video several encodes at once, sized to the processor and
   the video. The window stays quick (workers run below normal priority); the PC does not sleep mid-batch.
 - Never writes over an original (even through a mapped drive, `subst` or a junction). Outputs are written under a
-  temporary name and renamed only when complete, so a stop or a crash never leaves half a file.
+  temporary name and renamed only when complete: a stop never leaves half a file, and a crash can leave only a
+  `.cftmp` file, which the next run of the batch replaces.
 - Keeps dropped folders' layout (or the full path, or one folder, or next to the originals); existing outputs are
   replaced, skipped (re-running a big batch resumes it) or kept beside new numbered names.
 - Pause, stop, retry the failed files; outputs keep the originals' dates.
+
+<p align="center">
+  <img src="docs/images/images-done.png" width="860" alt="A finished batch of twelve photos converted to WebP, with each file's new size and the batch's speed">
+</p>
 
 ## Speed
 

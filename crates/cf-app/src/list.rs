@@ -84,19 +84,25 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab) -> ListAction {
         }
     };
 
+    // Status (progress bars, messages) gets its width first, then Size and the video facts; Name and Folder share the
+    // rest. (Sharing the width first pushed Status past the edge on the Video tab at the default window size.)
     let available = ui.available_width();
+    let (size, status, gaps) = (78.0, 170.0, 30.0);
+    let info = if video { (available - size - status - gaps - 260.0).clamp(80.0, 230.0) } else { 0.0 };
+    let shared = (available - size - info - status - gaps).max(160.0);
     let mut builder = TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(TableColumn::initial((available * 0.34).max(180.0)).at_least(120.0).clip(true))
-        .column(TableColumn::initial((available * 0.22).max(110.0)).at_least(60.0).clip(true))
-        .column(TableColumn::initial(78.0).at_least(60.0));
+        .column(TableColumn::initial(shared * 0.6).at_least(120.0).clip(true))
+        .column(TableColumn::initial(shared * 0.4).at_least(60.0).clip(true))
+        .column(TableColumn::initial(size).at_least(60.0));
     if video {
-        builder = builder.column(TableColumn::initial(250.0).at_least(80.0).clip(true));
+        builder = builder.column(TableColumn::initial(info).at_least(80.0).clip(true));
     }
-    builder = builder.column(TableColumn::remainder().at_least(120.0).clip(true));
+    // Not resizable, so it keeps filling the width left when the window is resized.
+    builder = builder.column(TableColumn::remainder().at_least(120.0).clip(true).resizable(false));
     let sort = tab.sort;
     let running = tab.is_running();
     let selected_rows = tab.selected.clone();
