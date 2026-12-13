@@ -31,24 +31,29 @@ each takes for a whole batch, and how good the files it writes are.
 
 ## Results
 
-ConvertForm 0.1.0.1 (audio: 0.1.0.2), Resizer3 3.1.6.14, AudioConverter 2.0.0, HandBrakeCLI 1.11.2. Times are whole batches; "Faster" is the original's time divided by ConvertForm's.
+Resizer3 3.1.6.14, AudioConverter 2.0.0, HandBrakeCLI 1.11.2; ConvertForm's version is with each table. Times are whole batches; "Faster" is the original's time divided by ConvertForm's.
 
 ### Images: Resizer3
 
-Speed, on 120 24-MP JPEGs of noise (and 40 6-MP PNGs, 24 HEICs), median of 3:
+ConvertForm 0.1.0.3. Speed, on 120 24-MP JPEGs of noise (20 MB each) and 40 6-MP PNGs of noise, made by
+`tools/bench/corpus.py images`; median of 3 (JPEG to JPEG at the same size: median of 5, 15 s apart, as it writes
+2.5 GB and the runs otherwise wait on each other's disk writes):
 
 | Batch | Resizer3 | ConvertForm | Faster | Output (Resizer3 / ConvertForm) |
 |---|---:|---:|---:|---|
-| JPEG to JPEG q90, same size | 2.80 s | 2.57 s | **1.09x** | 1670 / 1672 MB |
-| JPEG to JPEG q85, fit 1080p | 2.98 s | 2.17 s | **1.37x** | 164 / 164 MB |
-| JPEG to WebP q85, fit 4K, effort 2 | 6.83 s | 6.35 s | **1.08x** | 575 / 589 MB |
-| JPEG to PNG, 50%, level 6 | 12.35 s | 5.69 s | **2.17x** | 1931 / 1911 MB |
-| PNG to WebP q85, effort 2 | 2.11 s | 1.77 s | **1.19x** | 172 / 172 MB |
-| HEIC to JPEG q90 | fails every file | 1.89 s | only ConvertForm converts them | - / 336 MB |
-| JPEG to TIFF, 25% | 2.29 s | 1.18 s | **1.95x** | 515 / 515 MB |
-| JPEG to GIF, 25% | 2.44 s | 1.79 s | **1.37x** | 204 / 214 MB |
-| JPEG to BMP, 25% | 5.82 s | 1.21 s | **4.83x** | 515 / 515 MB |
-| JPEG to ICO | 1.55 s | 0.67 s | **2.30x** | 31 / 19 MB |
+| JPEG to JPEG q90, same size | 2.85 s | 2.62 s | **1.09x** | 2463 / 2462 MB |
+| JPEG to JPEG q85, fit 1080p | 3.00 s | 2.44 s | **1.23x** | 70 / 70 MB |
+| JPEG to WebP q85, fit 4K, effort 2 | 6.13 s | 5.72 s | **1.07x** | 429 / 432 MB |
+| JPEG to PNG, 50%, level 6 | 11.11 s | 5.46 s | **2.03x** | 1769 / 1787 MB |
+| PNG to WebP q85, effort 2 | 1.96 s | 1.76 s | **1.11x** | 171 / 171 MB |
+| HEIC to JPEG q90 (24 12-MP phone photos; 0.1.0.1) | fails every file | 1.89 s | only ConvertForm converts them | - / 336 MB |
+| JPEG to TIFF, 25% | 1.84 s | 1.49 s | **1.24x** | 515 / 515 MB |
+| JPEG to GIF, 25% | 2.81 s | 1.75 s | **1.61x** | 205 / 232 MB |
+| JPEG to BMP, 25% | 5.92 s | 1.53 s | **3.86x** | 515 / 515 MB |
+| JPEG to ICO | 1.96 s | 1.10 s | **1.78x** | 31 / 13 MB |
+
+The HEIC row is from ConvertForm 0.1.0.1 (its HEIC path has not changed since): nothing on the benchmark PC writes
+HEIC, so the photos are not in the corpus recipe.
 
 Quality, on 8 real 12-MP photos (SSIM of the luma and PSNR against the source resized in linear light; higher is
 better):
@@ -84,18 +89,25 @@ WAV output waits on the disk in both: during these runs backup software was read
 
 ### Video: VidCoder (HandBrake)
 
-6 clips of 20 s, 1080p30 with heavy grain (about 97 Mbit/s), one run each; HandBrake's preset against ConvertForm
-set to the same encoder, settings and extra encoder options:
+ConvertForm 0.1.0.4, HandBrakeCLI 1.11.2. 6 clips of 20 s, 1080p30 with heavy grain (about 95 Mbit/s), made by
+`tools/bench/corpus.py video`; one run each. HandBrake's preset against ConvertForm set to the same encoder, settings
+and extra encoder options; the graphics-card rows use the AMD Radeon RX 9070 XT (VCN) in both:
 
 | Preset | HandBrake | ConvertForm | Faster | Output (HandBrake / ConvertForm) | Quality (HandBrake / ConvertForm) |
 |---|---:|---:|---:|---|---|
-| Fast 1080p30 (x264 fast, RF 22, level 4.0) | 56.2 s | 46.1 s | **1.22x** | 280 / 290 MB | SSIM 0.951, 26.1 dB / **0.956**, 25.3 dB |
-| H.265 MKV 1080p30 (x265 10-bit slow, RF 22) | 154.7 s | 109.2 s | **1.42x** | 429 / 506 MB | SSIM 0.981, 30.2 dB / **0.986**, 30.1 dB |
-| AV1 MKV 2160p60 4K (SVT-AV1 10-bit preset 4, CRF 35) | 154.8 s | 119.9 s | **1.29x** | 260 / 345 MB | SSIM 0.984, 30.7 dB / **0.990, 31.4 dB** |
+| Fast 1080p30 (x264 fast, RF 22, level 4.0) | 78.5 s | 53.1 s | **1.48x** | 270 / 278 MB | SSIM 0.742, 25.1 dB / 0.726, **32.6 dB** |
+| H.265 MKV 1080p30 (x265 10-bit slow, RF 22) | 211.4 s | 160.9 s | **1.31x** | 649 / **437** MB | SSIM 0.703, 25.2 dB / **0.760, 33.5 dB** |
+| AV1 MKV 2160p60 4K (SVT-AV1 10-bit preset 4, CRF 35) | 293.1 s | 238.0 s | **1.23x** | 322 / 434 MB | SSIM 0.682, 25.1 dB / **0.795, 34.1 dB** |
+| H.265 VCN 1080p (graphics card, QP 25) | 40.7 s | 14.4 s | **2.83x** | 901 / **884** MB | SSIM 0.876, 27.4 dB / **0.881, 36.3 dB** |
+| AV1 VCN 2160p 4K (graphics card, 10-bit, QP 120) | 40.4 s | 13.7 s | **2.94x** | 93 / **81** MB | SSIM 0.673, 26.7 dB / **0.677, 32.7 dB** |
 
-HandBrake's preset includes its decomb filter, which took 52 of these 600 grainy frames per clip for interlaced and
-blended them: part of why its files are smaller and further from the source. ConvertForm deinterlaces only video
-marked as interlaced.
+HandBrake's presets include its comb detection and decomb filter, which took 596 of these 600 grainy progressive
+frames per clip for interlaced and deinterlaced them: the main reason its files are further from the source (the
+PSNR) and part of its time. ConvertForm deinterlaces only video marked as interlaced. HandBrake 1.11.2 has SVT-AV1
+4.1.0, ConvertForm 3.1.2.
+
+On the graphics card, ConvertForm decodes on the processor (decoding on the card and bringing every picture back for
+the filters made the same encodes 2.8 times slower) and runs two encodes at once.
 
 ### How FFmpeg is built
 

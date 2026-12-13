@@ -74,14 +74,15 @@ with the output quality checked as well ([every case, the method and the caveats
 
 | Batch | The original | ConvertForm |
 |---|---:|---:|
-| 120 24-MP JPEGs to 1080p JPEG | Resizer3 2.98 s | **2.17 s** (1.37x) |
-| 120 24-MP JPEGs to PNG at 50% | Resizer3 12.35 s | **5.69 s** (2.17x) |
+| 120 24-MP JPEGs to 1080p JPEG | Resizer3 3.00 s | **2.44 s** (1.23x) |
+| 120 24-MP JPEGs to PNG at 50% | Resizer3 11.11 s | **5.46 s** (2.03x) |
 | 24 HEIC photos to JPEG | Resizer3 cannot | **1.89 s** |
 | 400 short WAVs to MP3 | AudioConverter 7.90 s | **2.80 s** (2.83x) |
 | 40 songs to AAC | AudioConverter 14.24 s | **8.88 s** (1.60x) |
 | 40 songs to FLAC | AudioConverter 1.92 s | **1.64 s** (1.17x) |
-| 6 clips to H.265 10-bit (HandBrake's H.265 MKV 1080p30) | HandBrake 154.7 s | **109.2 s** (1.42x) |
-| 6 clips to AV1 (HandBrake's AV1 MKV 2160p60 4K) | HandBrake 154.8 s | **119.9 s** (1.29x) |
+| 6 clips to H.265 10-bit (HandBrake's H.265 MKV 1080p30) | HandBrake 211.4 s | **160.9 s** (1.31x) |
+| 6 clips to AV1 (HandBrake's AV1 MKV 2160p60 4K) | HandBrake 293.1 s | **238.0 s** (1.23x) |
+| 6 clips to H.265 on the graphics card (HandBrake's H.265 VCN 1080p) | HandBrake 40.7 s | **14.4 s** (2.83x) |
 
 The pictures and videos it writes score as well as the originals' or better (SSIM and PSNR against the source), and
 its audio decodes to the same samples or the same SNR. Every case measured is faster than the original.

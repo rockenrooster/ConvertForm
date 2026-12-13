@@ -401,8 +401,10 @@ pub struct VideoOptions {
     pub subtitles: Subtitles,
     pub chapters: bool,
     pub metadata: bool,
-    /// Hardware decoding (frees the processor for encoding).
-    pub hw_decode: bool,
+    /// Decoding on the graphics card. Off by default: the frames come back to the processor for the filters, which
+    /// made graphics-card encodes 2.8 times slower and processor encodes no faster on the benchmark PC. (Named
+    /// gpu_decode, not hw_decode, so settings saved with the old default on start off.)
+    pub gpu_decode: bool,
     /// Simultaneous encodes; 0 = decided from the cores and the video size.
     pub parallel: u32,
     /// The encoder's own parameters, "key=value:key=value", added to ConvertForm's (advanced): x264-params,
@@ -499,7 +501,7 @@ impl Preset {
             subtitles: Subtitles::Copy,
             chapters: true,
             metadata: true,
-            hw_decode: true,
+            gpu_decode: false,
             parallel: 0,
             h264_level: String::new(),
             encoder_params: String::new(),
@@ -526,11 +528,10 @@ impl Preset {
                 audio_codec: AudioCodecChoice::Aac,
                 audio_bitrate: 160,
                 mixdown: Mixdown::Stereo,
-                hw_decode: false,
                 ..base
             },
             Preset::Web => VideoOptions { container: Container::Webm, codec: VideoCodec::Vp9, quality: 32.0, ten_bit: false, audio_bitrate: 128, ..base },
-            Preset::Remux => VideoOptions { container: Container::Mkv, codec: VideoCodec::Copy, audio_codec: AudioCodecChoice::Copy, hw_decode: false, ..base },
+            Preset::Remux => VideoOptions { container: Container::Mkv, codec: VideoCodec::Copy, audio_codec: AudioCodecChoice::Copy, ..base },
         }
     }
 }
@@ -645,28 +646,41 @@ impl VideoOptions {
         w.min(h)
     }
 
-    /// Simultaneous encodes for this batch: processor encoders scale to a point per file, so a 32-thread PC runs
-    /// several 1080p encodes at once; graphics cards have one or two encoder engines; remuxing waits on the disk.
+    /// Simultaneous encodes for a batch of `files`: processor encoders scale to a point per file, so a 32-thread PC
+    /// runs several 1080p encodes at once; graphics cards have one or two encoder engines; remuxing waits on the disk.
     /// `largest_output_class`: the batch's largest [VideoOptions::output_class].
-    pub fn parallel_jobs(&self, largest_output_class: u32, cpu_threads: usize) -> usize {
+    pub fn parallel_jobs(&self, largest_output_class: u32, cpu_threads: usize, files: usize) -> usize {
         if self.parallel > 0 {
             return self.parallel as usize;
         }
-        if self.codec == VideoCodec::Copy {
-            return 4;
-        }
-        if self.accel != Accel::Cpu && self.codec != VideoCodec::Vp9 {
-            return 2;
-        }
-        let per_job = match largest_output_class {
-            0..=576 => 6,
-            577..=800 => 8,
-            801..=1200 => 12,
-            1201..=1600 => 16,
-            _ => 24,
+        let most = if self.codec == VideoCodec::Copy {
+            4
+        } else if self.accel != Accel::Cpu && self.codec != VideoCodec::Vp9 {
+            2
+        } else {
+            let per_job = match largest_output_class {
+                0..=576 => 6,
+                577..=800 => 8,
+                801..=1200 => 12,
+                1201..=1600 => 16,
+                _ => 24,
+            };
+            // SVT-AV1 keeps fewer threads busy per encode than x264 and x265: two 1080p encodes used 77% of a
+            // 32-thread PC, three 92% (and finished 15% sooner).
+            let per_job = if self.codec == VideoCodec::Av1 { per_job * 2 / 3 } else { per_job };
+            (cpu_threads / per_job).clamp(1, 8)
         };
-        (cpu_threads / per_job).clamp(1, 8)
+        balanced_rounds(most, files)
     }
+}
+
+/// The most encodes at once, up to `most`, that split `files` into full rounds: 6 files at up to 4 at once run as
+/// 3 and 3 (each with more threads), not 4 and then 2 (the second round leaving half the processor idle).
+fn balanced_rounds(most: usize, files: usize) -> usize {
+    if files == 0 {
+        return most;
+    }
+    files.div_ceil(files.div_ceil(most))
 }
 
 /// Everything decided about one file before its encode starts.
@@ -727,7 +741,7 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     }
     let encoder = options.accel.encoder(codec).ok_or_else(|| Error::msg(format!("{} has no {} encoder.", options.accel.label(), codec.label())))?;
     let reencode = codec != VideoCodec::Copy;
-    if options.hw_decode && reencode {
+    if options.gpu_decode && reencode {
         push(&mut a, &["-hwaccel", "auto"]);
     }
     // The range: a seek before opening (fast, and exact when re-encoding), a length after.
@@ -927,11 +941,14 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
                     if by_bitrate {
                         push(&mut a, &["-rc:v", "vbr_peak", "-b:v", &bitrate]);
                     } else {
-                        let qp = if codec == VideoCodec::Av1 { (q * 5.0).round().clamp(0.0, 255.0) } else { q.round() };
-                        let qp = format!("{qp:.0}");
-                        push(&mut a, &["-rc:v", "cqp", "-qp_i", &qp, "-qp_p", &qp]);
-                        if codec != VideoCodec::Av1 {
-                            push(&mut a, &["-qp_b", &qp]);
+                        // Predicted pictures a little coarser than key pictures, as HandBrake sets them (+2 for H.264
+                        // and H.265; +8 and +16 on AV1's 0-255 scale): about a quarter smaller at the same look.
+                        let (qp, max, p_step, b_step): (f32, f32, f32, f32) = if codec == VideoCodec::Av1 { (q * 5.0, 255.0, 8.0, 16.0) } else { (q, 51.0, 2.0, 2.0) };
+                        let value = |offset: f32| format!("{:.0}", (qp + offset).round().clamp(0.0, max));
+                        push(&mut a, &["-rc:v", "cqp", "-qp_i", &value(0.0), "-qp_p", &value(p_step)]);
+                        // HEVC on AMD has no B pictures (and no qp_b).
+                        if codec != VideoCodec::H265 {
+                            push(&mut a, &["-qp_b", &value(b_step)]);
                         }
                     }
                     if codec == VideoCodec::H265 && ten_bit {
@@ -1325,6 +1342,13 @@ mod tests {
         let gpu = VideoOptions { accel: Accel::Amd, ..Preset::Balanced.options() };
         let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &gpu, None, 4).unwrap());
         assert!(args.contains("hevc_amf") && args.contains("-rc:v cqp") && args.contains("p010le"), "{args}");
+        // HandBrake's steps between key and predicted pictures; decoded on the processor unless asked.
+        assert!(args.contains("-qp_i 24 -qp_p 26") && !args.contains("-qp_b") && !args.contains("-hwaccel"), "{args}");
+        let av1 = VideoOptions { codec: VideoCodec::Av1, ..gpu.clone() };
+        let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &av1, None, 4).unwrap());
+        assert!(args.contains("av1_amf") && args.contains("-qp_i 120 -qp_p 128 -qp_b 136"), "{args}");
+        let decoded = VideoOptions { gpu_decode: true, ..gpu.clone() };
+        assert!(joined(&plan(Path::new("in.mp4"), Path::new("out.mp4"), &info_1080p(), &decoded, None, 4).unwrap()).contains("-hwaccel auto"));
         let remux = Preset::Remux.options();
         let args = joined(&plan(Path::new("in.mp4"), Path::new("out.mkv"), &info_1080p(), &remux, None, 4).unwrap());
         assert!(args.contains("-c:v:0 copy") && args.contains("-map 0:4") && !args.contains("-hwaccel"), "{args}");
@@ -1366,12 +1390,18 @@ mod tests {
     #[test]
     fn parallel_jobs_fit_the_machine() {
         let o = Preset::Balanced.options();
-        assert_eq!(o.parallel_jobs(1080, 32), 2);
-        assert_eq!(o.parallel_jobs(720, 32), 4);
-        assert_eq!(o.parallel_jobs(2160, 32), 1);
-        assert_eq!(o.parallel_jobs(480, 4), 1);
-        assert_eq!(VideoOptions { parallel: 3, ..o.clone() }.parallel_jobs(2160, 32), 3);
-        assert_eq!(Preset::Remux.options().parallel_jobs(2160, 32), 4);
+        assert_eq!(o.parallel_jobs(1080, 32, 100), 2);
+        assert_eq!(o.parallel_jobs(720, 32, 100), 4);
+        assert_eq!(o.parallel_jobs(2160, 32, 100), 1);
+        assert_eq!(o.parallel_jobs(480, 4, 100), 1);
+        assert_eq!(VideoOptions { parallel: 3, ..o.clone() }.parallel_jobs(2160, 32, 100), 3);
+        assert_eq!(Preset::Remux.options().parallel_jobs(2160, 32, 100), 4);
+        // SVT-AV1 runs more at once; rounds are kept full: 6 files at up to 4 run 3 and 3; one file gets every thread.
+        let av1 = Preset::Smallest.options();
+        assert_eq!(av1.parallel_jobs(1080, 32, 100), 4);
+        assert_eq!(av1.parallel_jobs(1080, 32, 6), 3);
+        assert_eq!(av1.parallel_jobs(1080, 32, 1), 1);
+        assert_eq!(o.parallel_jobs(720, 32, 5), 3);
         // An upright phone video is 1080p like a landscape one; a size limit lowers the class.
         assert_eq!(o.output_class(1080, 1920), 1080);
         assert_eq!(VideoOptions { max_width: 1280, max_height: 720, ..o.clone() }.output_class(3840, 2160), 720);

@@ -597,7 +597,8 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 ui.checkbox(&mut o.grayscale, "Black and white");
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(&mut o.hw_decode, "Decode on the graphics card");
+                ui.checkbox(&mut o.gpu_decode, "Decode on the graphics card")
+                    .on_hover_text("For a slow processor. Usually slower: the pictures come back from the graphics card for the filters.");
                 ui.end_row();
             }
             label(ui, "Range");

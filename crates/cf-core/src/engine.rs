@@ -134,7 +134,7 @@ pub fn run(kind: Kind, shared: &Arc<Shared>, settings: &Settings) {
             options.priority = settings.priority;
             let job_object = win::Job::new();
             let largest = largest_output_class(shared, &options);
-            let parallel = options.parallel_jobs(largest, cpus);
+            let parallel = options.parallel_jobs(largest, cpus, shared.jobs.len());
             // Each encode gets an equal share of the processor.
             let run = RunOptions { workers: parallel, keep_dates: settings.keep_dates, cpu_threads: cpus, priority: settings.priority };
             batch::run(shared, run, &|job, temp, ctx| video::convert_file(job, temp, &options, ctx, job_object.as_ref()));

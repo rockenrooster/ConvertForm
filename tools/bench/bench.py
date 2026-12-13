@@ -120,6 +120,14 @@ def video_cases():
         ("6 clips, AV1 MKV 2160p60 4K (10-bit, preset 4)", hb("AV1 MKV 2160p60 4K"),
          cf([v], "--out", "{out}", "--preset", "fast1080", "--codec", "av1", "--crf", "35", "--speed", "5", "--ten-bit", "--container", "mkv",
             "--max", "3840x2160", "--video-audio", "opus", "--video-audio-bitrate", "160", "--encoder-params", av1_extra)),
+        # The graphics card (AMD VCN on the benchmark PC): HandBrake's VCN presets, ConvertForm's graphics-card preset
+        # set the same way (quality, speed "balanced", size limit, AAC 160 stereo, MP4).
+        ("6 clips, H.265 VCN 1080p (AMD graphics card)", hb("H.265 VCN 1080p"),
+         cf([v], "--out", "{out}", "--preset", "gpu", "--accel", "amd", "--codec", "h265", "--eight-bit", "--crf", "25", "--speed", "3",
+            "--max", "1920x1080", "--video-audio", "aac", "--video-audio-bitrate", "160")),
+        ("6 clips, AV1 VCN 2160p 4K (AMD graphics card, 10-bit)", hb("AV1 VCN 2160p 4K"),
+         cf([v], "--out", "{out}", "--preset", "gpu", "--accel", "amd", "--codec", "av1", "--ten-bit", "--crf", "24", "--speed", "3",
+            "--max", "3840x2160", "--video-audio", "aac", "--video-audio-bitrate", "160")),
     ]
 
 
