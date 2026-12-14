@@ -120,7 +120,7 @@ impl Accel {
 
     pub fn label(self) -> &'static str {
         match self {
-            Accel::Cpu => "Processor (best quality per size)",
+            Accel::Cpu => "CPU (best quality per size)",
             Accel::Nvidia => "NVIDIA NVENC",
             Accel::Amd => "AMD AMF",
             Accel::Intel => "Intel Quick Sync",

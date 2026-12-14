@@ -77,8 +77,8 @@ The preset is the starting point; every setting below it can then be changed.
 
 | Setting | Default (Balanced) | Why |
 |---|---|---|
-| Codec, encoder | H.265 on the processor | Best quality per size; graphics-card encoders are listed when this PC has them. |
-| Rate | Constant quality 24 | Every file gets the bits it needs; bitrate (with two passes on the processor) is there for size targets. |
+| Codec, encoder | H.265 on the CPU | Best quality per size; graphics-card encoders are listed when this PC has them. |
+| Rate | Constant quality 24 | Every file gets the bits it needs; bitrate (with two passes on the CPU) is there for size targets. |
 | Speed | Balanced (medium) | x265's own default; seven steps from fastest to slowest. |
 | 10-bit | On (not for H.264) | No banding in gradients, and HDR stays HDR. |
 | Resolution, frame rate | Same as the source | Limits (4K to 480p, 60 to 24 fps) are a choice; nothing is enlarged. |
@@ -90,7 +90,7 @@ The preset is the starting point; every setting below it can then be changed.
 | Black bars (Advanced) | Keep | Auto-crop samples the video at several points and removes only bars present in every sample. |
 | Rotate, mirror, black and white (Advanced) | Off | Phone videos are already turned upright from their rotation flag. |
 | Range (Advanced) | The whole file | Each file can be cut from one time to another. |
-| Decode on the graphics card (Advanced) | Off | Pictures decoded on the card come back to the processor for the filters: processor encodes were no faster. For slow processors, with processor encoders only: graphics-card encodes always decode on the processor (both on the card ran 2.8 times slower, and two at once timed the AMD driver out). |
+| Decode on the graphics card (Advanced) | Off | Pictures decoded on the card come back to the CPU for the filters: CPU encodes were no faster. For slow CPUs, with CPU encoders only: graphics-card encodes always decode on the CPU (both on the card ran 2.8 times slower, and two at once timed the AMD driver out). |
 | Keep chapters, keep metadata (Advanced) | On | |
 | At once (Advanced) | Auto | From the cores, the output size and the encoder, in full rounds; graphics cards run two. |
 | Encoder options, ffmpeg options (Advanced) | Empty | x264/x265/SVT-AV1 `key=value` parameters, or any ffmpeg output option, for what the window does not offer. |

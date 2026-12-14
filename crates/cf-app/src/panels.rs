@@ -1,5 +1,6 @@
-//! The settings column of each tab: quick presets, the main choices, and everything else under "Advanced".
-//! Every control writes straight into the settings, which are saved as they change.
+//! The settings column of each tab: quick presets, the main choices, and everything else under "Advanced", each group
+//! in a card with its controls filling one width. Every control writes straight into the settings, which are saved as
+//! they change.
 
 use eframe::egui::{self, RichText};
 
@@ -16,8 +17,9 @@ use cf_core::video::{
 
 use crate::theme;
 
+/// Labels on the left, controls filling the rest of the card.
 fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Grid::new(id).num_columns(2).spacing([12.0, 9.0]).min_col_width(92.0).show(ui, add);
+    egui::Grid::new(id).num_columns(2).spacing([12.0, 8.0]).min_col_width(104.0).show(ui, add);
 }
 
 fn label(ui: &mut egui::Ui, text: &str) {
@@ -27,7 +29,7 @@ fn label(ui: &mut egui::Ui, text: &str) {
 fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, items: &[(T, String)]) -> bool {
     let current = items.iter().find(|(v, _)| v == value).map(|(_, l)| l.clone()).unwrap_or_default();
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).selected_text(current).width(200.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text(current).width(ui.available_width()).truncate().show_ui(ui, |ui| {
         for (v, l) in items {
             changed |= ui.selectable_value(value, *v, l).changed();
         }
@@ -35,10 +37,51 @@ fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, items:
     changed
 }
 
-/// The "Advanced" section of a tab. Screen readers and UI Automation can open and close it too (egui's header shows
-/// whether it is open but ignores their requests).
+/// A slider filling the row, its value in a box of the same width on every row (so the right edges line up).
+pub fn slider(ui: &mut egui::Ui, slider: egui::Slider) -> egui::Response {
+    const VALUE: f32 = 80.0;
+    ui.scope(|ui| {
+        let width = ui.available_width();
+        let spacing = ui.spacing_mut();
+        spacing.slider_width = (width - VALUE - spacing.item_spacing.x).max(60.0);
+        spacing.interact_size.x = VALUE;
+        spacing.button_padding.x = 6.0;
+        ui.add(slider)
+    })
+    .inner
+}
+
+/// A text box filling the row.
+fn text_box(ui: &mut egui::Ui, text: &mut String, hint: &str) -> egui::Response {
+    ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(ui.available_width()))
+}
+
+/// The open/closed arrow of the "Advanced" bar: points right when closed, down when open.
+fn chevron(ui: &mut egui::Ui, openness: f32, response: &egui::Response) {
+    let color = ui.style().interact(response).fg_stroke.color;
+    let turn = egui::emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
+    let c = response.rect.center();
+    let points = [egui::vec2(-2.0, -4.0), egui::vec2(2.0, 0.0), egui::vec2(-2.0, 4.0)].map(|p| c + turn * p).to_vec();
+    ui.painter().line(points, egui::Stroke::new(1.8, color));
+}
+
+/// The "Advanced" bar of a tab and, when open, its card. Screen readers and UI Automation can open and close it too
+/// (egui's header shows whether it is open but ignores their requests).
 fn advanced(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
-    let header = egui::CollapsingHeader::new(RichText::new("Advanced").color(theme::QUIET)).id_salt(id).show(ui, add).header_response;
+    ui.add_space(10.0);
+    let header = ui
+        .scope(|ui| {
+            ui.visuals_mut().collapsing_header_frame = true; // the bar fills the column, with clear hover and pressed states
+            egui::CollapsingHeader::new(RichText::new("Advanced").font(theme::semibold(13.5)))
+                .id_salt(id)
+                .icon(chevron)
+                .show_unindented(ui, |ui| {
+                    ui.add_space(4.0);
+                    theme::card(ui, add);
+                })
+                .header_response
+        })
+        .inner;
     let open = ui.input(|i| {
         let asks = |action| i.has_accesskit_action_request(header.id, action);
         if asks(egui::accesskit::Action::Expand) {
@@ -103,7 +146,7 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
         (ImagePreset::Archive, "Archive · JPEG XL", "JPEG XL quality 90; JPEGs re-packed without loss"),
         (ImagePreset::Icons, "Icons · ICO", "Windows icons, 16 to 256 pixels"),
     ];
-    if let Some(preset) = pills(ui, &presets, accent) {
+    if let Some(preset) = theme::card(ui, |ui| pills(ui, &presets, accent)) {
         match preset {
             ImagePreset::Web => {
                 o.format = OutputFormat::Webp;
@@ -134,9 +177,8 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
             }
         }
     }
-    ui.add_space(6.0);
     theme::section(ui, "Output");
-    grid(ui, "image-main", |ui| {
+    theme::card(ui, |ui| grid(ui, "image-main", |ui| {
         label(ui, "Format");
         let items: Vec<(OutputFormat, String)> = OutputFormat::ALL.iter().map(|f| (*f, f.label().to_string())).collect();
         combo(ui, "image-format", &mut o.format, &items);
@@ -146,7 +188,7 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
         ui.end_row();
         if o.format.has_quality() {
             label(ui, "Quality");
-            ui.add(egui::Slider::new(&mut o.quality, 1..=100));
+            slider(ui, egui::Slider::new(&mut o.quality, 1..=100));
             ui.end_row();
             if o.format == OutputFormat::Webp && o.quality >= 100 {
                 ui.label("");
@@ -162,17 +204,17 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
         match o.format {
             OutputFormat::Webp => {
                 label(ui, "Effort");
-                ui.add(egui::Slider::new(&mut o.webp_effort, 0..=6)).on_hover_text("Higher: smaller files, slower.");
+                slider(ui, egui::Slider::new(&mut o.webp_effort, 0..=6)).on_hover_text("Higher: smaller files, slower.");
                 ui.end_row();
             }
             OutputFormat::Png => {
                 label(ui, "Compression");
-                ui.add(egui::Slider::new(&mut o.png_compression, 0..=9)).on_hover_text("Only size and speed change, never the pixels.");
+                slider(ui, egui::Slider::new(&mut o.png_compression, 0..=9)).on_hover_text("Only size and speed change, never the pixels.");
                 ui.end_row();
             }
             OutputFormat::Jxl => {
                 label(ui, "Effort");
-                ui.add(egui::Slider::new(&mut o.jxl_effort, 1..=9)).on_hover_text("Higher: smaller files, slower.");
+                slider(ui, egui::Slider::new(&mut o.jxl_effort, 1..=9)).on_hover_text("Higher: smaller files, slower.");
                 ui.end_row();
             }
             _ => {}
@@ -185,7 +227,7 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
             Resize::Keep => {}
             Resize::Percent => {
                 ui.label("");
-                ui.add(egui::Slider::new(&mut o.percent, 1.0..=400.0).suffix(" %").max_decimals(0));
+                slider(ui, egui::Slider::new(&mut o.percent, 1.0..=400.0).suffix(" %").max_decimals(0));
                 ui.end_row();
             }
             Resize::Fit => {
@@ -197,14 +239,10 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
                 });
                 ui.end_row();
                 ui.label("");
-                ui.horizontal(|ui| {
-                    for (name, w, h) in [("4K", 3840, 2160), ("1440p", 2560, 1440), ("1080p", 1920, 1080), ("720p", 1280, 720)] {
-                        if ui.selectable_label(o.max_width == w && o.max_height == h, name).clicked() {
-                            o.max_width = w;
-                            o.max_height = h;
-                        }
-                    }
-                });
+                let mut size = (o.max_width, o.max_height);
+                if theme::segmented(ui, &mut size, &[((3840, 2160), "4K"), ((2560, 1440), "1440p"), ((1920, 1080), "1080p"), ((1280, 720), "720p")]) {
+                    (o.max_width, o.max_height) = size;
+                }
                 ui.end_row();
             }
             Resize::LongEdge | Resize::Width | Resize::Height => {
@@ -218,7 +256,7 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
             ui.checkbox(&mut o.upscale, "Enlarge smaller pictures too");
             ui.end_row();
         }
-    });
+    }));
 
     advanced(ui, "image-advanced", |ui| {
         grid(ui, "image-advanced-grid", |ui| {
@@ -311,7 +349,7 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
         (AudioPreset::Flac, "FLAC", "Lossless"),
         (AudioPreset::Podcast, "Podcast", "MP3 128 kbps mono, loudness -16 LUFS"),
     ];
-    if let Some(preset) = pills(ui, &presets, accent) {
+    if let Some(preset) = theme::card(ui, |ui| pills(ui, &presets, accent)) {
         let keep = (o.keep_tags, o.keep_cover, o.smart_copy, o.soxr);
         *o = AudioOptions::default();
         (o.keep_tags, o.keep_cover, o.smart_copy, o.soxr) = keep;
@@ -338,9 +376,8 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
             }
         }
     }
-    ui.add_space(6.0);
     theme::section(ui, "Output");
-    grid(ui, "audio-main", |ui| {
+    theme::card(ui, |ui| grid(ui, "audio-main", |ui| {
         label(ui, "Format");
         let items: Vec<(AudioFormat, String)> = AudioFormat::ALL.iter().map(|f| (*f, f.label().to_string())).collect();
         combo(ui, "audio-format", &mut o.format, &items);
@@ -351,15 +388,12 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
         match o.format {
             AudioFormat::Mp3 => {
                 label(ui, "Mode");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut o.mp3_vbr, true, "Variable (VBR)");
-                    ui.selectable_value(&mut o.mp3_vbr, false, "Constant (CBR)");
-                });
+                theme::segmented(ui, &mut o.mp3_vbr, &[(true, "Variable (VBR)"), (false, "Constant (CBR)")]);
                 ui.end_row();
                 if o.mp3_vbr {
                     label(ui, "Quality");
                     let mut v = o.mp3_quality as i32;
-                    if ui.add(egui::Slider::new(&mut v, 0..=9).custom_formatter(|v, _| format!("V{v}"))).on_hover_text("V0: best (about 245 kbps). V2: about 190. V4: about 165.").changed() {
+                    if slider(ui, egui::Slider::new(&mut v, 0..=9).custom_formatter(|v, _| format!("V{v}"))).on_hover_text("V0: best (about 245 kbps). V2: about 190. V4: about 165.").changed() {
                         o.mp3_quality = v as u8;
                     }
                     ui.end_row();
@@ -372,7 +406,7 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
             AudioFormat::Wma => bitrate_row(ui, &mut o.bitrate, &[96, 128, 160, 192, 256, 320]),
             AudioFormat::Vorbis => {
                 label(ui, "Quality");
-                ui.add(egui::Slider::new(&mut o.vorbis_quality, -1..=10)).on_hover_text("6 is about 192 kbps.");
+                slider(ui, egui::Slider::new(&mut o.vorbis_quality, -1..=10)).on_hover_text("6 is about 192 kbps.");
                 ui.end_row();
             }
             AudioFormat::Flac if o.flac_custom_level => {
@@ -409,7 +443,7 @@ pub fn audio(ui: &mut egui::Ui, o: &mut AudioOptions) -> bool {
         let items: Vec<(Normalize, String)> = Normalize::ALL.iter().map(|n| (*n, n.label().to_string())).collect();
         combo(ui, "audio-normalize", &mut o.normalize, &items);
         ui.end_row();
-    });
+    }));
     advanced(ui, "audio-advanced", |ui| {
         ui.checkbox(&mut o.keep_tags, "Keep tags (title, artist, album...)");
         ui.checkbox(&mut o.keep_cover, "Keep cover art");
@@ -437,14 +471,15 @@ fn bitrate_row(ui: &mut egui::Ui, bitrate: &mut u32, choices: &[u32]) {
 pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bool {
     let before = (o.clone(), *preset);
     theme::section(ui, "Preset");
-    let items: Vec<(Preset, String)> = Preset::ALL.iter().map(|p| (*p, p.label().to_string())).collect();
-    if combo(ui, "video-preset", preset, &items) {
-        *o = preset.options();
-    }
-    theme::hint(ui, preset.hint());
-    ui.add_space(6.0);
+    theme::card(ui, |ui| {
+        let items: Vec<(Preset, String)> = Preset::ALL.iter().map(|p| (*p, p.label().to_string())).collect();
+        if combo(ui, "video-preset", preset, &items) {
+            *o = preset.options();
+        }
+        theme::hint(ui, preset.hint());
+    });
     theme::section(ui, "Video");
-    grid(ui, "video-main", |ui| {
+    theme::card(ui, |ui| grid(ui, "video-main", |ui| {
         label(ui, "Codec");
         let items: Vec<(VideoCodec, String)> = VideoCodec::ALL.iter().map(|c| (*c, c.label().to_string())).collect();
         if combo(ui, "video-codec", &mut o.codec, &items) {
@@ -477,15 +512,12 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 ui.end_row();
             }
             label(ui, "Rate");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut o.rate_control, RateControl::Quality, "Constant quality");
-                ui.selectable_value(&mut o.rate_control, RateControl::Bitrate, "Bitrate");
-            });
+            theme::segmented(ui, &mut o.rate_control, &[(RateControl::Quality, "Constant quality"), (RateControl::Bitrate, "Bitrate")]);
             ui.end_row();
             if o.rate_control == RateControl::Quality {
                 let (min, max, usual) = o.codec.quality_range(o.accel);
                 label(ui, "Quality");
-                ui.add(egui::Slider::new(&mut o.quality, min..=max).step_by(1.0).max_decimals(0))
+                slider(ui, egui::Slider::new(&mut o.quality, min..=max).step_by(1.0).max_decimals(0))
                     .on_hover_text(format!("Lower is better and larger. The usual value is {usual:.0}."));
                 ui.end_row();
                 ui.label("");
@@ -503,7 +535,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
             }
             label(ui, "Speed");
             let mut speed = o.speed as i32;
-            if ui.add(egui::Slider::new(&mut speed, 0..=6).custom_formatter(|v, _| video::SPEED_LABELS[v as usize].to_string())).changed() {
+            if slider(ui, egui::Slider::new(&mut speed, 0..=6).custom_formatter(|v, _| video::SPEED_LABELS[v as usize].to_string())).changed() {
                 o.speed = speed as u8;
             }
             ui.end_row();
@@ -542,10 +574,9 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
         let items: Vec<(Container, String)> = Container::ALL.iter().map(|c| (*c, c.label().to_string())).collect();
         combo(ui, "video-container", &mut o.container, &items);
         ui.end_row();
-    });
-    ui.add_space(4.0);
+    }));
     theme::section(ui, "Audio and subtitles");
-    grid(ui, "video-audio", |ui| {
+    theme::card(ui, |ui| grid(ui, "video-audio", |ui| {
         label(ui, "Tracks");
         let items: Vec<(AudioTracks, String)> = AudioTracks::ALL.iter().map(|t| (*t, t.label().to_string())).collect();
         combo(ui, "video-tracks", &mut o.audio_tracks, &items);
@@ -567,7 +598,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
         label(ui, "Subtitles");
         combo(ui, "video-subs", &mut o.subtitles, &[(Subtitles::Copy, "Keep".into()), (Subtitles::None, "Remove".into())]);
         ui.end_row();
-    });
+    }));
     advanced(ui, "video-advanced", |ui| {
         grid(ui, "video-advanced-grid", |ui| {
             if o.codec != VideoCodec::Copy {
@@ -599,7 +630,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 if o.accel == Accel::Cpu {
                     ui.label("");
                     ui.checkbox(&mut o.gpu_decode, "Decode on the graphics card")
-                        .on_hover_text("For a slow processor. Usually slower: the pictures come back from the graphics card for the filters.");
+                        .on_hover_text("For a slow CPU. Usually slower: the pictures come back from the graphics card for the filters.");
                     ui.end_row();
                 }
             }
@@ -623,9 +654,8 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
             ui.end_row();
             label(ui, "At once");
             let mut parallel = o.parallel as i32;
-            if ui
-                .add(egui::Slider::new(&mut parallel, 0..=8).custom_formatter(|v, _| if v == 0.0 { "Auto".into() } else { format!("{v:.0} encodes") }))
-                .on_hover_text("Encodes running together. Auto fits them to the processor's cores and the video size.")
+            if slider(ui, egui::Slider::new(&mut parallel, 0..=8).custom_formatter(|v, _| if v == 0.0 { "Auto".into() } else { format!("{v:.0} encodes") }))
+                .on_hover_text("Encodes running together. Auto fits them to the CPU's cores and the video size.")
                 .changed()
             {
                 o.parallel = parallel as u32;
@@ -638,12 +668,11 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                     VideoCodec::H265 => "x265, e.g. rect=0:rskip=2",
                     _ => "SVT-AV1, e.g. enable-qm=1",
                 };
-                ui.add(egui::TextEdit::singleline(&mut o.encoder_params).hint_text(hint).desired_width(200.0))
-                    .on_hover_text("The encoder's own key=value settings, separated by colons, added to ConvertForm's.");
+                text_box(ui, &mut o.encoder_params, hint).on_hover_text("The encoder's own key=value settings, separated by colons, added to ConvertForm's.");
                 ui.end_row();
             }
             label(ui, "ffmpeg options");
-            ui.add(egui::TextEdit::singleline(&mut o.extra_args).hint_text("e.g. -tune film").desired_width(200.0));
+            text_box(ui, &mut o.extra_args, "e.g. -tune film");
             ui.end_row();
         });
     });
@@ -655,35 +684,39 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
 pub fn destination(ui: &mut egui::Ui, kind: Kind, d: &mut Destination) -> bool {
     let before = d.clone();
     theme::section(ui, "Save to");
-    if d.layout != Layout::BesideOriginal {
-        ui.horizontal(|ui| {
-            let mut text = d.folder.to_string_lossy().into_owned();
-            let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width((ui.available_width() - 96.0).max(120.0)));
-            if edit.changed() {
-                d.folder = text.into();
+    theme::card(ui, |ui| {
+        if d.layout != Layout::BesideOriginal {
+            ui.horizontal(|ui| {
+                let mut text = d.folder.to_string_lossy().into_owned();
+                let browse = 84.0 + ui.spacing().item_spacing.x;
+                let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width((ui.available_width() - browse).max(120.0)));
+                if edit.changed() {
+                    d.folder = text.into();
+                }
+                if ui.add(egui::Button::new("Browse…").min_size(egui::vec2(84.0, 0.0))).clicked()
+                    && let Some(folder) = rfd::FileDialog::new().set_directory(&d.folder).pick_folder()
+                {
+                    d.folder = folder;
+                }
+            });
+            if !cf_core::plan::is_full_folder_path(&d.folder) {
+                ui.label(RichText::new("Use a full folder path, such as C:\\Converted.").color(theme::CAUTION).size(theme::SMALL));
             }
-            if ui.button("Browse…").clicked()
-                && let Some(folder) = rfd::FileDialog::new().set_directory(&d.folder).pick_folder()
-            {
-                d.folder = folder;
-            }
-        });
-        if !cf_core::plan::is_full_folder_path(&d.folder) {
-            ui.label(RichText::new("Use a full folder path, such as C:\\Converted.").color(theme::CAUTION).size(theme::SMALL));
+            ui.add_space(4.0);
         }
-    }
-    grid(ui, &format!("dest-{kind:?}"), |ui| {
-        label(ui, "Folders");
-        let items: Vec<(Layout, String)> = Layout::ALL.iter().map(|l| (*l, l.label().to_string())).collect();
-        combo(ui, &format!("layout-{kind:?}"), &mut d.layout, &items);
-        ui.end_row();
-        label(ui, "If it exists");
-        let items: Vec<(Existing, String)> = Existing::ALL.iter().map(|e| (*e, e.label().to_string())).collect();
-        combo(ui, &format!("existing-{kind:?}"), &mut d.existing, &items);
-        ui.end_row();
-        label(ui, "Name ends");
-        ui.add(egui::TextEdit::singleline(&mut d.name_suffix).hint_text("nothing added").desired_width(200.0));
-        ui.end_row();
+        grid(ui, &format!("dest-{kind:?}"), |ui| {
+            label(ui, "Folders");
+            let items: Vec<(Layout, String)> = Layout::ALL.iter().map(|l| (*l, l.label().to_string())).collect();
+            combo(ui, &format!("layout-{kind:?}"), &mut d.layout, &items);
+            ui.end_row();
+            label(ui, "If it exists");
+            let items: Vec<(Existing, String)> = Existing::ALL.iter().map(|e| (*e, e.label().to_string())).collect();
+            combo(ui, &format!("existing-{kind:?}"), &mut d.existing, &items);
+            ui.end_row();
+            label(ui, "Name ends");
+            text_box(ui, &mut d.name_suffix, "nothing added");
+            ui.end_row();
+        });
     });
     *d != before
 }
@@ -698,7 +731,7 @@ pub fn column(ui: &mut egui::Ui, kind: Kind, settings: &mut Settings) -> bool {
             video(ui, &mut tab.preset, &mut tab.options)
         }
     };
-    ui.add_space(8.0);
     changed |= destination(ui, kind, settings.destination_mut(kind));
+    ui.add_space(8.0);
     changed
 }

@@ -4,6 +4,13 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- A new icon: Resizer3's pinwheel of four blocks, tilted, in ConvertForm's colours.
+- Settings, cleaner: each group in its own card, controls lined up at one width, two- and three-way choices as
+  segmented buttons, and "Advanced" as a full-width bar. The Settings window is grouped the same way and closes with
+  Esc.
+- "Open folder" sits with the Convert button instead of a small link at the bottom left.
+- Video: the encoder reads "CPU" instead of "Processor".
+
 ## 0.1.0.5
 
 - Video: graphics-card encodes always decode on the processor. "Decode on the graphics card" (off by default) now

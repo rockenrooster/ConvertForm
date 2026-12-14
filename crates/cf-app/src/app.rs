@@ -403,19 +403,17 @@ impl App {
         let mut retry = false;
         let mut open_folder = false;
         ui.horizontal(|ui| {
+            ui.set_min_height(38.0); // the label sits level with the buttons
             let beside = destination.layout == cf_core::plan::Layout::BesideOriginal;
             let where_to = if beside { "next to the originals".to_string() } else { destination.folder.display().to_string() };
-            ui.label(RichText::new(format!("Saving to {where_to}")).color(theme::FAINT).size(theme::SMALL));
-            if !beside && ui.small_button("Open").clicked() {
-                open_folder = true;
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = |text: &str| egui::Button::new(text.to_owned()).min_size(Vec2::new(96.0, 38.0));
                 if running {
-                    if ui.add(egui::Button::new(RichText::new("Stop").font(theme::semibold(14.0))).min_size(Vec2::new(90.0, 38.0))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Stop").font(theme::semibold(14.0))).min_size(Vec2::new(96.0, 38.0))).clicked() {
                         stop = true;
                     }
                     let paused = batch.as_ref().is_some_and(|b| b.is_paused());
-                    if ui.add(egui::Button::new(if paused { "Resume" } else { "Pause" }).min_size(Vec2::new(90.0, 38.0))).clicked() {
+                    if ui.add(button(if paused { "Resume" } else { "Pause" })).clicked() {
                         toggle_pause = true;
                     }
                 } else {
@@ -423,10 +421,18 @@ impl App {
                     if theme::primary_button(ui, &text, accent, count > 0 && !adding).clicked() {
                         convert = true;
                     }
-                    if failed > 0 && ui.add(egui::Button::new(format!("Retry {failed}")).min_size(Vec2::new(90.0, 38.0))).clicked() {
+                    if failed > 0 && ui.add(button(&format!("Retry {failed}"))).clicked() {
                         retry = true;
                     }
                 }
+                // With the other buttons, where it is wanted once files are converted.
+                if !beside && ui.add(button("Open folder")).on_hover_text(destination.folder.display().to_string()).clicked() {
+                    open_folder = true;
+                }
+                // What is left, on the left: where the files go (cut short with … when the window is narrow).
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(format!("Saving to {where_to}")).color(theme::QUIET).size(theme::SMALL)).truncate());
+                });
             });
         });
         if open_folder {
@@ -458,38 +464,43 @@ impl App {
             Dialog::None => {}
             Dialog::Settings => {
                 let s = &mut self.settings;
-                egui::Modal::new(egui::Id::unique("modal-settings")).show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.heading("Settings");
-                    ui.add_space(6.0);
-                    egui::Grid::new("settings-grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                        ui.label(RichText::new("Threads").color(theme::QUIET));
-                        let cpus = cf_core::logical_cpus() as u32;
-                        let mut t = s.threads;
-                        ui.add(egui::Slider::new(&mut t, 0..=cpus.max(1) * 2).custom_formatter(move |v, _| if v == 0.0 { format!("All {cpus}") } else { format!("{v:.0}") }))
-                            .on_hover_text("Images and audio convert this many files at once. Video decides by itself (Video, Advanced).");
-                        s.threads = t;
-                        ui.end_row();
-                        ui.label(RichText::new("Priority").color(theme::QUIET));
-                        ui.horizontal(|ui| {
-                            for p in [win::Priority::Low, win::Priority::BelowNormal, win::Priority::Normal] {
-                                ui.selectable_value(&mut s.priority, p, p.label());
+                let modal = modal(ctx, "modal-settings").show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.horizontal(|ui| {
+                        ui.heading("Settings");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("✕").size(13.0)).min_size(Vec2::splat(28.0))).on_hover_text("Close (Esc)").clicked() {
+                                close = true;
                             }
                         });
-                        ui.end_row();
-                        ui.label("");
-                        theme::hint(ui, "Below normal keeps the PC responsive while every core works.");
-                        ui.end_row();
-                        ui.label("");
+                    });
+                    let row_label = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).color(theme::QUIET));
+                    theme::section(ui, "Speed");
+                    theme::card(ui, |ui| {
+                        egui::Grid::new("settings-speed").num_columns(2).spacing([12.0, 8.0]).min_col_width(80.0).show(ui, |ui| {
+                            row_label(ui, "Threads");
+                            let cpus = cf_core::logical_cpus() as u32;
+                            let mut t = s.threads;
+                            panels::slider(ui, egui::Slider::new(&mut t, 0..=cpus.max(1) * 2).custom_formatter(move |v, _| if v == 0.0 { format!("All {cpus}") } else { format!("{v:.0}") }))
+                                .on_hover_text("Images and audio convert this many files at once. Video decides by itself (Video, Advanced).");
+                            s.threads = t;
+                            ui.end_row();
+                            row_label(ui, "Priority");
+                            let priorities = [win::Priority::Low, win::Priority::BelowNormal, win::Priority::Normal].map(|p| (p, p.label()));
+                            theme::segmented(ui, &mut s.priority, &priorities);
+                            ui.end_row();
+                            ui.label("");
+                            theme::hint(ui, "Below normal keeps the PC responsive while every core works.");
+                            ui.end_row();
+                        });
+                    });
+                    theme::section(ui, "Files and power");
+                    theme::card(ui, |ui| {
                         ui.checkbox(&mut s.keep_dates, "Converted files keep the originals' dates");
-                        ui.end_row();
-                        ui.label("");
                         ui.checkbox(&mut s.stay_awake, "Keep the PC awake while converting");
-                        ui.end_row();
-                        ui.label("");
-                        ui.checkbox(&mut s.check_updates, "Check for updates when starting");
-                        ui.end_row();
-                        ui.label(RichText::new("FLAC").color(theme::QUIET));
+                    });
+                    theme::section(ui, "FLAC");
+                    theme::card(ui, |ui| {
                         let audio = &mut s.audio.options;
                         let mut custom = audio.flac_custom_level;
                         if ui.checkbox(&mut custom, "Choose the compression level").on_hover_text("Off: level 5, the standard every player handles.").changed() {
@@ -499,42 +510,45 @@ impl App {
                                 audio.flac_custom_level = false;
                             }
                         }
-                        ui.end_row();
                         if audio.flac_custom_level {
-                            ui.label("");
-                            ui.add(egui::Slider::new(&mut audio.flac_level, 0..=12).text("level"));
-                            ui.end_row();
-                            ui.label("");
+                            panels::slider(ui, egui::Slider::new(&mut audio.flac_level, 0..=12).custom_formatter(|v, _| format!("Level {v:.0}")));
                             let (text, color) = if audio.flac_level > cf_core::audio::DEFAULT_FLAC_LEVEL {
                                 ("Above 5, some car stereos and other hardware players cannot play the files.", theme::CAUTION)
                             } else {
                                 ("The sound is the same at every level; higher levels only make smaller files, more slowly.", theme::QUIET)
                             };
-                            ui.label(RichText::new(text).color(color).size(theme::SMALL));
-                            ui.end_row();
+                            ui.add(egui::Label::new(RichText::new(text).color(color).size(theme::SMALL)).wrap());
                         }
                     });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Check for updates now").clicked() {
-                            let updater = Arc::clone(&self.updater);
-                            std::thread::spawn(move || updater.check());
-                            self.toast = Some(("Checking for updates…".into(), Instant::now()));
-                        }
-                        if ui.button("Open the log").clicked() {
-                            win::open(&cf_core::data_dir().join("ConvertForm.log"));
-                        }
+                    theme::section(ui, "Updates and help");
+                    theme::card(ui, |ui| {
+                        ui.checkbox(&mut s.check_updates, "Check for updates when starting");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Check for updates now").clicked() {
+                                let updater = Arc::clone(&self.updater);
+                                std::thread::spawn(move || updater.check());
+                                self.toast = Some(("Checking for updates…".into(), Instant::now()));
+                            }
+                            if ui.button("Open the log").clicked() {
+                                win::open(&cf_core::data_dir().join("ConvertForm.log"));
+                            }
+                        });
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        if ui.add(egui::Button::new("Close").min_size(Vec2::new(96.0, 32.0))).clicked() {
                             close = true;
                         }
                     });
                 });
+                // Esc or a click outside closes it too.
+                if modal.should_close() {
+                    close = true;
+                }
             }
             Dialog::About => {
-                egui::Modal::new(egui::Id::unique("modal-about")).show(ctx, |ui| {
+                modal(ctx, "modal-about").show(ctx, |ui| {
                     ui.set_width(440.0);
                     ui.horizontal(|ui| {
                         if let Some(logo) = &self.logo {
@@ -562,7 +576,7 @@ impl App {
                 let result = self.updater.last_result();
                 let downloading = self.updater.is_downloading();
                 let progress = self.updater.download_progress();
-                egui::Modal::new(egui::Id::unique("modal-update")).show(ctx, |ui| {
+                modal(ctx, "modal-update").show(ctx, |ui| {
                     ui.set_width(520.0);
                     match result.as_deref() {
                         Some(r) if r.can_download => {
@@ -627,7 +641,7 @@ impl App {
                 });
             }
             Dialog::CloseWhileRunning => {
-                egui::Modal::new(egui::Id::unique("modal-close")).show(ctx, |ui| {
+                modal(ctx, "modal-close").show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.heading("Stop converting?");
                     ui.label("Files in progress are not saved; finished ones stay.");
@@ -648,7 +662,7 @@ impl App {
                 });
             }
             Dialog::FlacWarning => {
-                let modal = egui::Modal::new(egui::Id::unique("modal-flac")).show(ctx, |ui| {
+                let modal = modal(ctx, "modal-flac").show(ctx, |ui| {
                     ui.set_width(440.0);
                     ui.heading("Choose the FLAC compression level?");
                     ui.add_space(4.0);
@@ -676,7 +690,7 @@ impl App {
             }
             Dialog::Message(title, text) => {
                 let (title, text) = (title.clone(), text.clone());
-                egui::Modal::new(egui::Id::unique("modal-message")).show(ctx, |ui| {
+                modal(ctx, "modal-message").show(ctx, |ui| {
                     ui.set_width(420.0);
                     ui.heading(title);
                     ui.label(text);
@@ -762,6 +776,11 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_millis(30));
     }
+}
+
+/// A dialog in a window's frame: its margin, rounding and shadow (egui's default popup frame left almost no margin).
+fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::window(&ctx.global_style()))
 }
 
 fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, stroke: egui::Stroke) {

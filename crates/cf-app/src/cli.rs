@@ -54,7 +54,7 @@ Video:
   --container mp4|mkv|webm|mov      --crf <q>     --speed <0-6>    --max <W>x<H>
   --ten-bit | --eight-bit           (10-bit: H.265, AV1, VP9; no banding, keeps HDR)
   --video-audio auto|copy|aac|opus|ac3|mp3|flac   --video-audio-bitrate <kbps>
-  --encoder-params <k=v:k=v>        added to x264-params, x265-params or svtav1-params (processor encoders)
+  --encoder-params <k=v:k=v>        added to x264-params, x265-params or svtav1-params (CPU encoders)
   --rotate 90|180|270     clockwise   --flip   --sharpen off|light|medium|strong   --grayscale
   --start <time>          --end <time>          each file's range, as 1:30 or 90 (seconds)
   --jobs <n>              simultaneous encodes (default: from the cores)

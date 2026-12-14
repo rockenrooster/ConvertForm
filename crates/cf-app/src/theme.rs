@@ -7,7 +7,9 @@ use cf_core::input::Kind;
 
 pub const BG: Color32 = Color32::from_rgb(0x0A, 0x0E, 0x16);
 pub const PANEL: Color32 = Color32::from_rgb(0x10, 0x16, 0x22);
-pub const RAISED: Color32 = Color32::from_rgb(0x18, 0x20, 0x31);
+/// A group of settings, a step up from the panel.
+pub const CARD: Color32 = Color32::from_rgb(0x15, 0x1C, 0x2B);
+pub const RAISED: Color32 = Color32::from_rgb(0x1B, 0x24, 0x37);
 pub const ROW_ALT: Color32 = Color32::from_rgb(0x13, 0x1A, 0x28);
 pub const HOVER: Color32 = Color32::from_rgb(0x27, 0x34, 0x52);
 pub const PRESSED: Color32 = Color32::from_rgb(0x34, 0x45, 0x6E);
@@ -125,8 +127,44 @@ pub fn install(ctx: &egui::Context) {
 pub fn section(ui: &mut egui::Ui, text: &str) {
     let mut job = egui::text::LayoutJob::default();
     job.append(&text.to_uppercase(), 0.0, egui::TextFormat { font_id: semibold(11.0), color: QUIET, extra_letter_spacing: 1.4, ..Default::default() });
-    ui.add_space(4.0);
+    ui.add_space(10.0);
     ui.label(job);
+    ui.add_space(1.0);
+}
+
+/// A rounded card holding one group of settings, as wide as the column.
+pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(R_PANEL))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// Choices side by side in one rounded control, the chosen one filled. `value` changes when another is clicked.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, items: &[(T, &str)]) -> bool {
+    let mut changed = false;
+    egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, HAIRLINE)).corner_radius(CornerRadius::same(R_CONTROL)).inner_margin(Margin::same(2)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let gaps = 2.0 * (items.len() as f32 - 1.0);
+        let each = ((ui.available_width() - gaps) / items.len() as f32).floor().max(40.0);
+        ui.horizontal(|ui| {
+            for (item, text) in items {
+                let on = *value == *item;
+                let label = egui::RichText::new(*text).color(if on { Color32::WHITE } else { QUIET });
+                if ui.add_sized([each, 24.0], egui::Button::selectable(on, label)).clicked() && !on {
+                    *value = *item;
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
 }
 
 /// Quiet explanatory text.
