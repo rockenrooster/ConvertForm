@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.6
+
 - A new icon: Resizer3's pinwheel of four blocks, tilted, in ConvertForm's colours.
 - Settings, cleaner: each group in its own card, controls lined up at one width, two- and three-way choices as
   segmented buttons, and "Advanced" as a full-width bar. The Settings window is grouped the same way and closes with
