@@ -4,7 +4,8 @@ development instance with its own data folder, so an installed copy and its sett
 
 It adds files from the command line and from a second start (as Send to does while the window is open), converts on
 each tab and checks the outputs, stops a video batch and checks that nothing half-written is left, walks the FLAC
-level switch in Settings with its warning, opens About, and closes the window.
+level switch in Settings with its warning, walks a pretend update's bar (What's new, Install now, Later), opens About,
+and closes the window.
 
   powershell -ExecutionPolicy Bypass -Command "& tools\gui-smoke.ps1 -Out <empty folder> -Images a.jpg,b.png
       -Audio c.flac,d.m4a -Video e.mkv,f.webm -LongVideo g.mp4 [-Exe target\release\ConvertForm.exe]"
@@ -92,6 +93,8 @@ $Out = (Resolve-Path $Out).Path
 
 # A fresh development instance whose tabs save under $Out (and that imports nothing).
 $env:CONVERTFORM_DEV = $Dev
+# A pretend update, for the update bar: nothing can be downloaded for it, so Install now fails safely.
+$env:CONVERTFORM_FAKE_UPDATE = "9.9.9.9"
 $data = Join-Path $env:LOCALAPPDATA "ConvertForm-dev-$Dev"
 Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $data | Out-Null
@@ -171,6 +174,20 @@ try {
     [void](Click $box "the FLAC switch")
     $box = Find-Named $window "^Choose the compression level$" 10
     Check ((Toggle-State $box) -eq "Off") "Settings: turning it off needs no warning"
+    [void](Click (Find-Named $window "^Close$" 5 "Button") "Close Settings")
+
+    # The update bar: What's new in its own window, Install now in one click, Later hides the bar (Settings keeps it).
+    Check ($null -ne (Find-Named $window "^ConvertForm 9\.9\.9\.9 is ready$" 5)) "Update: the bar says the update is ready"
+    [void](Click (Find-Named $window "^What's new$" 5 "Button") "What's new")
+    Check ($null -ne (Find-Named $window "^What's new in ConvertForm 9\.9\.9\.9$" 5)) "Update: What's new opens its own window"
+    [void](Click (Find-Named $window "^Close$" 5 "Button") "Close What's new")
+    Check ($null -eq (Find-Named $window "^What's new in ConvertForm" 1)) "Update: What's new closes"
+    [void](Click (Find-Named $window "^Install now$" 5 "Button") "Install now")
+    Check ($null -ne (Find-Named $window "^No downloadable update is available\.$" 10)) "Update: Install now starts at once (a pretend update stops safely)"
+    [void](Click (Find-Named $window "^Later$" 5 "Button") "Later")
+    Check ($null -eq (Find-Named $window "^Install now$" 1 "Button")) "Update: Later hides the bar"
+    [void](Click (Find-Named $window "^$Gear$" 5 "Button") "Settings")
+    Check ($null -ne (Find-Named $window "^Install 9\.9\.9\.9$" 5 "Button")) "Update: Settings still offers it after Later"
     [void](Click (Find-Named $window "^Close$" 5 "Button") "Close Settings")
 
     # About shows the version.

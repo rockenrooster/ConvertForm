@@ -173,15 +173,15 @@ pub fn hint(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).size(SMALL).color(QUIET)).wrap());
 }
 
-/// The big call-to-action button in a tab's accent colour, with clear hover and pressed states.
-pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32, enabled: bool) -> egui::Response {
+/// A call-to-action button in `color` (a tab's accent; green for Install now), with clear hover and pressed states.
+pub fn primary_button(ui: &mut egui::Ui, text: &str, color: Color32, enabled: bool, size: Vec2) -> egui::Response {
     let fill = if enabled { color } else { color.gamma_multiply(0.35) };
     let text_color = if enabled { Color32::from_rgb(0x08, 0x0C, 0x14) } else { FAINT };
     let button = egui::Button::new(egui::RichText::new(text).font(semibold(15.0)).color(text_color))
         .fill(fill)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(190.0, 38.0));
+        .min_size(size);
     let response = ui.add_enabled(enabled, button);
     if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
         // Lighter on hover, darker while pressed: seen at a glance.

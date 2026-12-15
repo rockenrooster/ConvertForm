@@ -11,7 +11,7 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Vec2};
 use cf_core::batch::Shared;
 use cf_core::input::{self, Kind};
 use cf_core::settings::Settings;
-use cf_core::update::{UpdateCheckResult, UpdateService, Version};
+use cf_core::update::{UpdateService, Version};
 use cf_core::util::{human_bytes, human_duration};
 use cf_core::{PRODUCT_NAME, VERSION, win};
 
@@ -22,7 +22,8 @@ enum Dialog {
     None,
     Settings,
     About,
-    Update,
+    /// The notes from this version to the one offered (the update bar's What's new).
+    WhatsNew,
     CloseWhileRunning,
     Message(String, String),
     /// Confirms choosing the FLAC level (Settings), then goes back to Settings.
@@ -41,7 +42,12 @@ pub struct App {
     updater: Arc<UpdateService>,
     update_checked: bool,
     started: Instant,
+    /// Install now was pressed: the update downloads, then installs and the window closes (or update_error says why not).
     installing: bool,
+    update_download: Option<std::thread::JoinHandle<cf_core::Result<PathBuf>>>,
+    update_error: Option<String>,
+    /// Later: the update bar hides until the next start (or the next check from Settings).
+    update_later: bool,
     close_confirmed: bool,
     taskbar: Option<win::Taskbar>,
     logo: Option<egui::TextureHandle>,
@@ -73,6 +79,11 @@ impl App {
         let updater = Arc::new(UpdateService::new(Version::parse(VERSION).unwrap_or_default()));
         let ctx = cc.egui_ctx.clone();
         updater.set_status_callback(move || ctx.request_repaint());
+        // A development aid (CONVERTFORM_FAKE_UPDATE=9.9.9.9): an update "found", to look at the update bar and What's
+        // new. Install now fails safely: there is nothing to download.
+        if let Some(version) = std::env::var("CONVERTFORM_FAKE_UPDATE").ok().and_then(|v| Version::parse(&v)) {
+            updater.pretend_update(version);
+        }
         let icon = include_bytes!("../assets/icon_48.rgba");
         let logo = Some(cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([48, 48], icon), egui::TextureOptions::LINEAR));
         let current = settings.tab;
@@ -88,6 +99,9 @@ impl App {
             update_checked: false,
             started: Instant::now(),
             installing: false,
+            update_download: None,
+            update_error: None,
+            update_later: false,
             close_confirmed: false,
             taskbar: win::Taskbar::new(),
             logo,
@@ -258,15 +272,93 @@ impl App {
                 if ui.add(egui::Button::new(RichText::new("⚙").size(16.0)).min_size(Vec2::splat(30.0))).on_hover_text("Settings").clicked() {
                     self.dialog = Dialog::Settings;
                 }
-                if let Some(result) = self.updater.last_result().filter(|r| r.can_download) {
-                    let text = format!("Update to {}", result.latest_version_text);
-                    let button = egui::Button::new(RichText::new(text).color(Color32::from_rgb(8, 12, 20)).font(theme::semibold(13.0))).fill(theme::GOOD).corner_radius(14);
-                    if ui.add(button).clicked() {
-                        self.dialog = Dialog::Update;
-                    }
-                }
             });
         });
+    }
+
+    /// The update bar under the header (as WaveForm's): Install now is the one click. ConvertForm closes, the installer
+    /// runs without a question (only its progress shows) and opens ConvertForm again. What's new shows the notes from
+    /// this version to the new one; Later hides the bar until the next start.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(result) = self.updater.last_result().filter(|r| r.can_download) else { return };
+        if self.update_later && !self.installing {
+            return;
+        }
+        let version = result.latest_version_text.clone();
+        let fill = theme::BG.lerp_to_gamma(theme::GOOD, 0.10);
+        let frame = egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(16, 0));
+        egui::Panel::top("update-banner").exact_size(50.0).frame(frame).show(ui, |ui| {
+            let edge = ui.max_rect();
+            ui.painter().hline(edge.x_range(), edge.bottom(), egui::Stroke::new(1.0, theme::GOOD.gamma_multiply(0.45)));
+            ui.horizontal_centered(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.installing {
+                        if install_button(ui, !self.any_running()).clicked() {
+                            self.install_update();
+                        }
+                        let button = |text: &str| egui::Button::new(text.to_owned()).min_size(Vec2::new(84.0, 32.0));
+                        if ui.add(button("Later")).on_hover_text("Hide this until ConvertForm starts again").clicked() {
+                            self.update_later = true;
+                        }
+                        if ui.add(button("What's new")).on_hover_text("What changed from your version to this one").clicked() {
+                            self.dialog = Dialog::WhatsNew;
+                        }
+                    }
+                    // What is left, on the left (cut short with … when the window is narrow).
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.5, theme::GOOD);
+                        let quiet = |text: String| egui::Label::new(RichText::new(text).size(theme::SMALL).color(theme::QUIET)).truncate();
+                        if self.installing {
+                            let pct = self.updater.download_progress();
+                            ui.label(RichText::new(format!("Downloading {PRODUCT_NAME} {version}")).font(theme::semibold(14.0)).color(theme::TEXT));
+                            ui.allocate_ui(Vec2::new(200.0, 8.0), |ui| theme::bar(ui, (pct / 100.0) as f32, theme::GOOD, 8.0));
+                            ui.add(quiet(format!("{pct:.0} %  ·  {PRODUCT_NAME} closes, updates itself and opens again")));
+                            return;
+                        }
+                        ui.label(RichText::new(format!("{PRODUCT_NAME} {version} is ready")).font(theme::semibold(14.0)).color(theme::TEXT));
+                        match &self.update_error {
+                            Some(error) => ui.add(egui::Label::new(RichText::new(error).size(theme::SMALL).color(theme::ERROR)).truncate()),
+                            None => ui.add(quiet(format!("Install now: {PRODUCT_NAME} closes, updates itself and opens again."))),
+                        };
+                    });
+                });
+            });
+        });
+    }
+
+    /// Install now: the signed installer downloads in the background; `finish_update` runs it once it is in.
+    fn install_update(&mut self) {
+        self.installing = true;
+        self.update_error = None;
+        let updater = Arc::clone(&self.updater);
+        self.update_download = Some(std::thread::spawn(move || updater.download_latest()));
+    }
+
+    /// Once the download is in: the installer starts (it opens ConvertForm again when it is done) and the window closes.
+    /// A batch started meanwhile is never cut short: the update then waits for Install now again.
+    fn finish_update(&mut self, ctx: &egui::Context) {
+        let Some(download) = self.update_download.take_if(|d| d.is_finished()) else { return };
+        let outcome = download.join().unwrap_or_else(|_| Err(cf_core::Error::msg("The download stopped unexpectedly.")));
+        let outcome = outcome.and_then(|setup| {
+            if self.any_running() {
+                return Err(cf_core::Error::msg("Downloaded: press Install now again once the conversions finish."));
+            }
+            let _ = self.settings.save();
+            self.updater.install_downloaded_update(&setup)
+        });
+        match outcome {
+            Ok(()) => {
+                cf_core::log::write("update: installer started");
+                self.close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                cf_core::log::write(&format!("update failed: {}", e.message));
+                self.installing = false;
+                self.update_error = Some(e.message);
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------------------------------- list
@@ -418,7 +510,7 @@ impl App {
                     }
                 } else {
                     let text = if count == 0 { "Convert".to_string() } else { format!("Convert {count} {}", kind.noun(count)) };
-                    if theme::primary_button(ui, &text, accent, count > 0 && !adding).clicked() {
+                    if theme::primary_button(ui, &text, accent, count > 0 && !adding, Vec2::new(190.0, 38.0)).clicked() {
                         convert = true;
                     }
                     if failed > 0 && ui.add(button(&format!("Retry {failed}"))).clicked() {
@@ -458,6 +550,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
+        let mut install = false;
         let mut flac_warning = false;
         let mut flac_answer: Option<bool> = None;
         match &self.dialog {
@@ -523,12 +616,31 @@ impl App {
                     theme::section(ui, "Updates and help");
                     theme::card(ui, |ui| {
                         ui.checkbox(&mut s.check_updates, "Check for updates when starting");
+                        let checking = self.updater.is_checking();
+                        let result = self.updater.last_result();
+                        let status = match &result {
+                            _ if checking => "Looking for updates…".to_string(),
+                            _ if self.installing => "Downloading the update…".to_string(),
+                            Some(r) if r.can_download => format!("{PRODUCT_NAME} {} is ready.", r.latest_version_text),
+                            Some(r) => r.message.clone(),
+                            None => "Not checked yet.".to_string(),
+                        };
+                        theme::hint(ui, &format!("Version {VERSION}  ·  {status}"));
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Check for updates now").clicked() {
+                            if ui.add_enabled(!checking, egui::Button::new("Check for updates now")).clicked() {
                                 let updater = Arc::clone(&self.updater);
                                 std::thread::spawn(move || updater.check());
-                                self.toast = Some(("Checking for updates…".into(), Instant::now()));
+                                self.update_later = false;
+                            }
+                            // After Later, still one click from here.
+                            if let Some(r) = result.as_ref().filter(|r| r.can_download) {
+                                let busy = self.installing || self.tabs.iter().any(Tab::is_running);
+                                let text = format!("Install {}", r.latest_version_text);
+                                if ui.add_enabled(!busy, egui::Button::new(text)).on_hover_text(INSTALL_HOVER).on_disabled_hover_text(INSTALL_WAIT).clicked() {
+                                    install = true;
+                                    close = true;
+                                }
                             }
                             if ui.button("Open the log").clicked() {
                                 win::open(&cf_core::data_dir().join("ConvertForm.log"));
@@ -572,74 +684,55 @@ impl App {
                     });
                 });
             }
-            Dialog::Update => {
-                let result = self.updater.last_result();
-                let downloading = self.updater.is_downloading();
-                let progress = self.updater.download_progress();
-                modal(ctx, "modal-update").show(ctx, |ui| {
-                    ui.set_width(520.0);
-                    match result.as_deref() {
-                        Some(r) if r.can_download => {
-                            ui.heading(format!("{PRODUCT_NAME} {} is ready", r.latest_version_text));
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                for notes in &r.notes {
-                                    ui.label(RichText::new(format!("{}", notes.version)).font(theme::semibold(14.0)));
-                                    for item in &notes.items {
-                                        ui.label(format!("•  {item}"));
-                                    }
-                                    ui.add_space(4.0);
-                                }
-                                if r.notes.is_empty() {
-                                    theme::hint(ui, "The release notes could not be read; the update itself is verified.");
-                                }
+            Dialog::WhatsNew => match self.updater.last_result().filter(|r| r.can_download) {
+                None => close = true,
+                Some(r) => {
+                    // Every version after this one up to the one offered, from the newer release's changelog.
+                    let busy = self.any_running() || self.installing;
+                    let modal = modal(ctx, "modal-whats-new").show(ctx, |ui| {
+                        ui.set_width(560.0);
+                        ui.heading(format!("What's new in {PRODUCT_NAME} {}", r.latest_version_text));
+                        let since = match r.notes.len() {
+                            0 => format!("You have {}.", r.current_version),
+                            1 => format!("Since your {}: 1 update.", r.current_version),
+                            n => format!("Since your {}: {n} updates, newest first.", r.current_version),
+                        };
+                        theme::hint(ui, &since);
+                        ui.add_space(8.0);
+                        if r.notes.is_empty() {
+                            ui.label(match &r.notes_error {
+                                Some(error) => format!("The notes could not be read just now ({error}). The update itself is signed and ready."),
+                                None => "This version came without notes.".to_string(),
                             });
-                            ui.add_space(8.0);
-                            if downloading || self.installing {
-                                theme::bar(ui, (progress / 100.0) as f32, theme::GOOD, 8.0);
-                                theme::hint(ui, "Downloading and checking the signed installer…");
-                            } else {
-                                ui.horizontal(|ui| {
-                                    let busy = self.tabs.iter().any(Tab::is_running);
-                                    let install = ui.add_enabled(!busy, egui::Button::new(RichText::new("Install and restart").font(theme::semibold(14.0))));
-                                    if busy {
-                                        theme::hint(ui, "Available when the conversions finish.");
-                                    }
-                                    if install.clicked() {
-                                        self.installing = true;
-                                        let updater = Arc::clone(&self.updater);
-                                        let ctx = ctx.clone();
-                                        std::thread::spawn(move || {
-                                            let outcome = updater.download_latest().and_then(|path| updater.install_downloaded_update(&path));
-                                            match outcome {
-                                                Ok(()) => {
-                                                    cf_core::log::write("update: installer started");
-                                                    std::process::exit(0);
-                                                }
-                                                Err(e) => {
-                                                    cf_core::log::write(&format!("update failed: {}", e.message));
-                                                    win::message_box(PRODUCT_NAME, &format!("The update could not be installed:\n\n{}", e.message));
-                                                    ctx.request_repaint();
-                                                }
-                                            }
-                                        });
-                                    }
-                                    if ui.button("Later").clicked() {
-                                        close = true;
-                                    }
-                                });
-                            }
                         }
-                        other => {
-                            ui.heading("Updates");
-                            ui.label(other.map_or("Not checked yet.".to_string(), |r: &UpdateCheckResult| r.message.clone()));
-                            if ui.button("Close").clicked() {
+                        egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 240.0).clamp(160.0, 480.0)).show(ui, |ui| {
+                            for notes in &r.notes {
+                                ui.label(RichText::new(notes.version.to_string()).font(theme::semibold(14.0)).color(theme::GOOD));
+                                for item in &notes.items {
+                                    ui.horizontal_top(|ui| {
+                                        ui.label(RichText::new("•").color(theme::QUIET));
+                                        ui.add(egui::Label::new(item.as_str()).wrap());
+                                    });
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if install_button(ui, !busy).clicked() {
+                                install = true;
+                            }
+                            if ui.add(egui::Button::new("Close").min_size(Vec2::new(96.0, 32.0))).on_hover_text("Esc").clicked() {
                                 close = true;
                             }
-                        }
+                        });
+                    });
+                    // Esc or a click outside closes it too.
+                    if modal.should_close() {
+                        close = true;
                     }
-                });
-            }
+                }
+            },
             Dialog::CloseWhileRunning => {
                 modal(ctx, "modal-close").show(ctx, |ui| {
                     ui.set_width(420.0);
@@ -701,8 +794,12 @@ impl App {
                 });
             }
         }
-        if close {
+        if close || install {
             self.dialog = Dialog::None;
+        }
+        if install {
+            self.update_later = false; // the bar shows the download
+            self.install_update();
         }
         if flac_warning {
             self.dialog = Dialog::FlacWarning;
@@ -778,6 +875,14 @@ impl App {
     }
 }
 
+const INSTALL_HOVER: &str = "Downloads the signed update, closes ConvertForm, installs it and opens it again. Your settings stay.";
+const INSTALL_WAIT: &str = "After the conversions: let them finish or stop them first.";
+
+/// Install now, in the update bar and What's new: green, like every "go" in the app.
+fn install_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    theme::primary_button(ui, "Install now", theme::GOOD, enabled, Vec2::new(124.0, 32.0)).on_hover_text(INSTALL_HOVER).on_disabled_hover_text(INSTALL_WAIT)
+}
+
 /// A dialog in a window's frame: its margin, rounding and shadow (egui's default popup frame left almost no margin).
 fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
     egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::window(&ctx.global_style()))
@@ -830,6 +935,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Dialog::CloseWhileRunning;
         }
+        self.finish_update(ctx);
         self.taskbar(frame);
         self.save_settings_if_changed();
         self.screenshot_step(ctx);
@@ -852,6 +958,7 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("header").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(14, 4))).show(ui, |ui| self.header(ui));
+        self.update_banner(ui);
         egui::Panel::bottom("footer").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 4))).show(ui, |ui| self.footer(ui));
         // "settings-column", not "settings": hints that did not wrap (0.1.0.2 and before) pushed the remembered width to
         // the maximum, so the new id starts everyone at the default once.

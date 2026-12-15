@@ -113,8 +113,9 @@ quality) if they are on the PC.
 
 ## Updates
 
-ConvertForm checks GitHub for a newer release when it starts (Settings can turn this off) and offers it with its
-notes. An update is installed only when its manifest carries a valid signature from this project's key, compiled into
+ConvertForm checks GitHub for a newer release when it starts (Settings can turn this off) and offers it in a bar under
+the header: Install now updates in one click (ConvertForm closes, installs the update and opens again), and What's new
+shows what changed since your version. An update is installed only when its manifest carries a valid signature from this project's key, compiled into
 the app, and the downloaded installer's size and SHA-256 match it. The check sends nothing about you or your PC: one
 request to `api.github.com` with the user agent `ConvertForm/<version>`.
 
