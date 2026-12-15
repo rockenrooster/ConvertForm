@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.7
+
 - Updates install with one click: a bar under the header offers Install now (ConvertForm closes, updates itself and
   opens again), Later, and What's new, which shows what changed since your version in its own window.
 - Settings shows the version and what the last update check found, and can still install an update after Later.
