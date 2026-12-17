@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.8
+
 - A damaged or giant picture (over 1,000 megapixels, or an output that large) is refused with a message instead of
   closing ConvertForm.
 - A JPEG with a damaged header no longer makes the JPEGs after it fail too ("two SOI markers").
