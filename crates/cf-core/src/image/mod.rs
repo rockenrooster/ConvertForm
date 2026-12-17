@@ -272,12 +272,13 @@ impl ImageOptions {
         if width == 0 || height == 0 {
             return (0, 0);
         }
-        let by = |scale: f64| ((width as f64 * scale) as u32).max(1).min(65_535 * 4);
-        let by_h = |scale: f64| ((height as f64 * scale) as u32).max(1).min(65_535 * 4);
+        // A hair over before rounding down: 70 % of 1000 is 700, although 0.7 is stored as 0.6999...
+        let by = |scale: f64| ((width as f64 * scale + 1e-6) as u32).max(1).min(65_535 * 4);
+        let by_h = |scale: f64| ((height as f64 * scale + 1e-6) as u32).max(1).min(65_535 * 4);
         let scale = match self.resize {
             Resize::Keep => return (width, height),
             Resize::Percent => {
-                let s = (self.percent.clamp(1.0, 400.0) / 100.0) as f64;
+                let s = self.percent.clamp(1.0, 400.0) as f64 / 100.0;
                 return (by(s), by_h(s));
             }
             Resize::Fit => {
@@ -327,10 +328,27 @@ fn from_native(image: cf_native::Image) -> Result<Decoded> {
     Ok(Decoded { source: (image.width, image.height), raster, orientation, icc: image.icc, exif: image.exif, xmp: image.xmp, iptc: None, note: None })
 }
 
+/// Pictures over this many pixels are refused, not decoded: a damaged or hostile header can claim 65,535 x 65,535
+/// pixels (17 GB) in a few bytes, and memory that cannot be had closes the app. cf_image.c has the same limit.
+const MAX_PIXELS: u64 = 1_000_000_000;
+
+fn check_size(what: &str, width: u32, height: u32) -> Result<()> {
+    let pixels = width as u64 * height as u64;
+    if pixels <= MAX_PIXELS {
+        return Ok(());
+    }
+    Err(Error::msg(format!("{what} too large: {width} x {height} pixels ({} MP), over the {} MP ConvertForm handles.", pixels / 1_000_000, MAX_PIXELS / 1_000_000)))
+}
+
 /// Converts one picture. `extension` (lower case, no dot) decides only when the bytes have no signature (TGA).
 /// `threads` is how many threads this one picture may use (decoders that can split the work).
 pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u32) -> Result<Converted> {
     let kind = meta::sniff(data);
+    if let Some((w, h)) = display_size(data) {
+        check_size("The picture is", w, h)?;
+        let (w, h) = options.working_size(w, h);
+        check_size("The output would be", w, h)?;
+    }
 
     // JPEG -> JPEG XL without loss, when the size and orientation stay.
     if options.format == OutputFormat::Jxl && options.jxl_lossless_jpeg && kind == Sniffed::Jpeg && options.metadata == Metadata::KeepAll && !options.strip_gps {
@@ -372,6 +390,7 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
     let turned = orientation >= 5;
     let (display_w, display_h) = if turned { (source.1, source.0) } else { (source.0, source.1) };
     let (target_w, target_h) = options.working_size(display_w, display_h);
+    check_size("The output would be", target_w, target_h)?;
     let (stored_w, stored_h) = if turned { (target_h, target_w) } else { (target_w, target_h) };
     let raster = raster.resize(stored_w, stored_h, options.filter)?;
     let raster = raster.orient(orientation);
@@ -386,7 +405,7 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
         }
     }
     let exif = if keep_all { exif } else { None };
-    let xmp = if keep_all { xmp.map(|x| xmp_reset_orientation(&x)) } else { None };
+    let xmp = output_xmp(xmp, options, true);
     let iptc = if keep_all { iptc } else { None };
     let meta = cf_native::Meta { icc: icc.as_deref(), exif: exif.as_deref(), xmp: xmp.as_deref() };
 
@@ -423,7 +442,7 @@ fn jpeg_transcode(data: &[u8], options: &ImageOptions) -> Result<Option<Converte
             {
                 meta::exif_strip_gps(exif);
             }
-            meta::jpeg_marker_splice(&bytes, exif.as_deref(), markers.xmp.as_deref(), markers.iptc.as_deref())
+            meta::jpeg_marker_splice(&bytes, exif.as_deref(), output_xmp(markers.xmp, options, false).as_deref(), markers.iptc.as_deref())
         }
         Metadata::ColorOnly | Metadata::StripAll => None,
     };
@@ -486,7 +505,7 @@ fn jpeg_to_webp_planes(data: &[u8], options: &ImageOptions, threads: u32) -> Res
             meta::exif_strip_gps(exif);
         }
     }
-    let xmp = if keep_all { markers.xmp.map(|x| xmp_reset_orientation(&x)) } else { None };
+    let xmp = output_xmp(markers.xmp, options, true);
     let meta = cf_native::Meta { icc: icc.as_deref(), exif: exif.as_deref(), xmp: xmp.as_deref() };
     let webp = cf_native::webp::Options {
         quality: options.quality.clamp(1, 100) as f32,
@@ -528,6 +547,54 @@ pub fn display_size(data: &[u8]) -> Option<(u32, u32)> {
         Sniffed::Gif if data.len() >= 10 => Some((u16::from_le_bytes([data[6], data[7]]) as u32, u16::from_le_bytes([data[8], data[9]]) as u32)),
         _ => None,
     }
+}
+
+/// The XMP to write: only when all metadata is kept, its orientation reset when the pixels were turned upright, and
+/// without GPS when the location is to go.
+fn output_xmp(xmp: Option<Vec<u8>>, options: &ImageOptions, upright: bool) -> Option<Vec<u8>> {
+    let xmp = xmp.filter(|_| options.metadata == Metadata::KeepAll)?;
+    let xmp = if upright { xmp_reset_orientation(&xmp) } else { xmp };
+    Some(if options.strip_gps { xmp_strip_gps(&xmp) } else { xmp })
+}
+
+/// XMP without its GPS properties (exif:GPSLatitude, drone-dji:GpsLongitude, ...), written as attributes or as
+/// elements. Everything else stays as it was.
+fn xmp_strip_gps(xmp: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(xmp) else { return xmp.to_vec() };
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.to_ascii_lowercase().find(":gps") {
+        let start = rest[..at].rfind(|c: char| !is_name(c)).map_or(0, |i| i + 1);
+        let end = at + rest[at..].find(|c: char| !is_name(c)).unwrap_or(rest.len() - at);
+        let (before, name, after) = (&rest[..start], &rest[start..end], &rest[end..]);
+        // What to keep before the property, and how much after its name goes with it.
+        let property = if name.starts_with("xmlns:") {
+            None
+        } else if let Some(open) = before.strip_suffix('<') {
+            match after.find('>') {
+                Some(i) if after[..i].ends_with('/') => Some((open, i + 1)),
+                Some(_) => after.find(&format!("</{name}>")).map(|i| (open, i + name.len() + 3)),
+                None => None,
+            }
+        } else if before.ends_with(|c: char| c.is_ascii_whitespace()) && (after.starts_with("=\"") || after.starts_with("='")) {
+            after[2..].find(&after[1..2]).map(|i| (before.trim_end(), i + 3))
+        } else {
+            None
+        };
+        match property {
+            Some((keep, len)) => {
+                out.push_str(keep);
+                rest = &after[len..];
+            }
+            None => {
+                out.push_str(&rest[..end]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.into_bytes()
 }
 
 /// XMP's tiff:Orientation set to 1, in either form it is written.
@@ -953,6 +1020,61 @@ mod tests {
     }
 
     #[test]
+    fn whole_percents_and_fits_are_exact() {
+        // 70 % of 1000 is 700, although 0.7 is stored as 0.6999...
+        let mut o = ImageOptions { resize: Resize::Percent, upscale: true, ..Default::default() };
+        for percent in 1..=400u32 {
+            o.percent = percent as f32;
+            for side in [123u32, 1000, 4000, 6000] {
+                assert_eq!(o.target_size(side, side).0, (side * percent / 100).max(1), "{percent} % of {side}");
+            }
+        }
+        // Fit lands on the box exactly.
+        o.resize = Resize::Fit;
+        (o.max_width, o.max_height) = (1920, 100_000);
+        for width in 1921..6000 {
+            assert_eq!(o.target_size(width, 1000).0, 1920, "{width} px wide");
+        }
+    }
+
+    #[test]
+    fn remove_location_also_clears_xmp_gps() {
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description exif:GPSLatitude="52,22.5N" exif:GPSLongitude="4,53.4E" xmp:Rating="4"><exif:GPSAltitude>12/1</exif:GPSAltitude><dc:subject>trip</dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let jpeg = meta::jpeg_insert_markers(sample_jpeg(None), None, Some(xmp), None);
+        for format in [OutputFormat::Jpeg, OutputFormat::Webp, OutputFormat::Png] {
+            let options = ImageOptions { format, metadata: Metadata::KeepAll, strip_gps: true, ..Default::default() };
+            let out = written(&convert(&jpeg, "jpg", &options, 1).unwrap());
+            let text = String::from_utf8_lossy(&out);
+            assert!(!text.contains("exif:GPS"), "{format:?} kept the location");
+            assert!(text.contains(r#"xmp:Rating="4""#) && text.contains("<dc:subject>trip</dc:subject>"), "{format:?} lost the rest of the XMP");
+        }
+    }
+
+    #[test]
+    fn huge_pictures_are_refused_before_decoding() {
+        let gif = |w: u16, h: u16| {
+            let [w0, w1] = w.to_le_bytes();
+            let [h0, h1] = h.to_le_bytes();
+            [&b"GIF89a"[..], &[w0, w1, h0, h1, 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]].concat()
+        };
+        let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..], &[0, 1, 0, 0, 0, 1, 0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let mut jpeg = sample_jpeg(None);
+        let mut sof = 2;
+        while jpeg[sof + 1] != 0xC0 {
+            sof += 2 + u16::from_be_bytes([jpeg[sof + 2], jpeg[sof + 3]]) as usize;
+        }
+        jpeg[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xDC, 0xFF, 0xDC]); // 65,500 x 65,500: libjpeg's largest
+        for (file, extension) in [(gif(65535, 65535), "gif"), (png, "png"), (jpeg, "jpg")] {
+            let error = convert(&file, extension, &ImageOptions::default(), 1).unwrap_err().to_string();
+            assert!(error.starts_with("The picture is too large: "), "{extension}: {error}");
+        }
+        // 400 MP reads, but not made 16 times larger.
+        let options = ImageOptions { resize: Resize::Percent, percent: 400.0, upscale: true, ..Default::default() };
+        let error = convert(&gif(20000, 20000), "gif", &options, 1).unwrap_err().to_string();
+        assert!(error.starts_with("The output would be too large: 80000 x 80000"), "{error}");
+    }
+
+    #[test]
     fn bmp_headers_are_right() {
         let rgb = Raster::new(3, 2, 3, vec![10; 18]).unwrap();
         let bmp = encode_bmp(&rgb);
@@ -1131,5 +1253,12 @@ mod tests {
         let xmp = br#"<rdf tiff:Orientation="6"/><tiff:Orientation>8</tiff:Orientation>"#;
         let out = String::from_utf8(xmp_reset_orientation(xmp)).unwrap();
         assert!(out.contains(r#"tiff:Orientation="1""#) && out.contains("<tiff:Orientation>1</tiff:Orientation>"));
+    }
+
+    #[test]
+    fn xmp_gps_goes_in_every_form() {
+        let xmp = "<rdf:Description xmlns:gps=\"x\" exif:GPSLatitude='1N'\n   drone-dji:GpsLongitude=\"2E\" xmp:Rating=\"4\"><exif:GPSVersionID>2.2.0.0</exif:GPSVersionID><exif:GPSFoo/></rdf:Description>";
+        let out = String::from_utf8(xmp_strip_gps(xmp.as_bytes())).unwrap();
+        assert_eq!(out, "<rdf:Description xmlns:gps=\"x\" xmp:Rating=\"4\"></rdf:Description>");
     }
 }

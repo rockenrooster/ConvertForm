@@ -1,7 +1,8 @@
 # Packs the native libraries vcpkg built (vcpkg_installed\x64-windows-static-release: headers, static libraries without
 # their debug information, pkg-config files and the exported ffmpeg program sources) into one zip for CI, and pins it in
-# vcpkg\native.lock. Run after `build.ps1 -Deps` whenever vcpkg.json or an overlay port changes, then upload the zip as
-# the asset of a release tagged native-<hash> (not a v... tag: installed copies never see it as an update):
+# vcpkg\native.lock. Run after `build.ps1 -Deps` whenever vcpkg.json, vcpkg-configuration.json, an overlay port or the
+# triplet changes, then upload the zip as the asset of a release tagged native-<hash> (not a v... tag: installed copies
+# never see it as an update):
 #
 #   pwsh tools\native-bundle.ps1
 #   gh release create native-<hash> artifacts\native-x64-windows-static-release-<hash>.zip --prerelease --title "Native libraries <hash>" --notes "For CI."
@@ -11,8 +12,8 @@ $triplet = "x64-windows-static-release"
 $installed = Join-Path $root "vcpkg_installed\$triplet"
 if (!(Test-Path (Join-Path $installed "share\ffmpeg\fftools-src\sources.txt"))) { throw "Build the native libraries first: .\build.ps1 -Deps" }
 
-# The bundle is named after what produced it: the manifest and the overlay ports.
-$inputs = @((Join-Path $root "vcpkg.json")) + @(Get-ChildItem (Join-Path $root "vcpkg\ports") -Recurse -File | Sort-Object FullName | ForEach-Object FullName)
+# The bundle is named after what produced it: the manifest, the registry baseline, the overlay ports and triplet.
+$inputs = @("vcpkg.json", "vcpkg-configuration.json" | ForEach-Object { Join-Path $root $_ }) + @(Get-ChildItem (Join-Path $root "vcpkg\ports"), (Join-Path $root "vcpkg\triplets") -Recurse -File | Sort-Object FullName | ForEach-Object FullName)
 $sha = [Security.Cryptography.SHA256]::Create()
 $all = New-Object IO.MemoryStream
 foreach ($file in $inputs) { $bytes = [IO.File]::ReadAllBytes($file); $all.Write($bytes, 0, $bytes.Length) }

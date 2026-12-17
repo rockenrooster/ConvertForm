@@ -129,17 +129,54 @@ pub fn path() -> PathBuf {
     crate::data_dir().join("settings.json")
 }
 
+/// The settings in `text`, and whether all of it was read. A value of the wrong type (a hand edit, or a setting
+/// whose meaning changed) costs only itself: every other value is kept.
+fn parse(text: &str) -> (Settings, bool) {
+    // A UTF-8 byte order mark from a hand edit must not lose the settings.
+    let Ok(file) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else {
+        return (Settings::default(), false);
+    };
+    if let Ok(settings) = serde_json::from_value(file.clone()) {
+        return (settings, true);
+    }
+    let mut kept = serde_json::to_value(Settings::default()).unwrap_or_default();
+    keep_readable(&mut kept, "", &file);
+    (serde_json::from_value(kept).unwrap_or_default(), false)
+}
+
+/// Puts each value of `file` (found at the JSON pointer `at`) into `kept` where it leaves `kept` readable as
+/// Settings, field by field inside objects that do not read as a whole.
+fn keep_readable(kept: &mut serde_json::Value, at: &str, file: &serde_json::Value) {
+    let Some(fields) = file.as_object() else { return };
+    for (key, value) in fields {
+        let path = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+        let mut trial = kept.clone();
+        let Some(slot) = trial.pointer_mut(&path) else { continue }; // not a setting
+        *slot = value.clone();
+        if serde_json::from_value::<Settings>(trial.clone()).is_ok() {
+            *kept = trial;
+        } else {
+            keep_readable(kept, &path, value);
+        }
+    }
+}
+
 impl Settings {
     /// The saved settings, or the defaults (with the originals' settings imported on the first start).
     pub fn load() -> Settings {
-        let mut settings = std::fs::read(path())
-            .ok()
-            .and_then(|bytes| {
-                // A UTF-8 byte order mark from a hand edit must not lose the settings.
-                let text = String::from_utf8_lossy(&bytes);
-                serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')).ok()
-            })
-            .unwrap_or_default();
+        let file = path();
+        let mut settings = match std::fs::read(&file) {
+            Ok(bytes) => {
+                let (settings, whole) = parse(&String::from_utf8_lossy(&bytes));
+                if !whole {
+                    // The next save replaces settings.json: what did not read is kept to look at.
+                    let _ = std::fs::write(file.with_file_name("settings.bad.json"), &bytes);
+                    crate::log::write("settings.json was partly unreadable: kept what read, the file is in settings.bad.json");
+                }
+                settings
+            }
+            Err(_) => Settings::default(),
+        };
         if !settings.imported {
             settings.imported = true;
             settings.import_originals();
@@ -296,6 +333,17 @@ mod tests {
         assert_eq!(partial.threads, 8);
         assert_eq!(partial.images.options.quality, 70);
         assert_eq!(partial.images.options.format, OutputFormat::Webp);
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_type_loses_only_itself() {
+        let (settings, whole) = parse(r#"{"threads": 8, "imported": true, "keep_dates": "yes", "images": {"options": {"quality": "high", "percent": 50.0}}}"#);
+        assert!(!whole);
+        assert_eq!((settings.threads, settings.imported, settings.keep_dates), (8, true, true));
+        assert_eq!(settings.images.options.percent, 50.0);
+        assert_eq!(settings.images.options.quality, ImageOptions::default().quality);
+        assert_eq!(parse("not json"), (Settings::default(), false));
+        assert_eq!(parse(&serde_json::to_string(&settings).unwrap()), (settings, true));
     }
 
     #[test]

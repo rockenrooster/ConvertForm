@@ -39,6 +39,9 @@ try {
     $new = @(git ls-files --others --exclude-standard)
     $unasked = @($new | Where-Object { $_ -notin $allowed })
     if ($unasked) { throw "New files would be published: $($unasked -join ', '). Add them to .gitignore, delete them, or name them with -AllowNew." }
+    # Nor an edit nobody committed: the release commit takes only what the release itself changes.
+    $edited = @(git status --porcelain --untracked-files=no | ForEach-Object { $_.Substring(3) })
+    if ($edited) { throw "Uncommitted changes would be published: $($edited -join ', '). Commit or stash them first." }
 
     if (!$Version) {
         $current = (Get-Content VERSION -Raw).Trim()
@@ -48,6 +51,10 @@ try {
     $tag = "v$Version"
     if (git tag --list $tag) { throw "Tag $tag exists already." }
     if (git ls-remote --tags origin "refs/tags/$tag") { throw "Remote tag $tag exists already." }
+
+    # The tests CI runs, before anything is changed or tagged.
+    cargo test --locked --workspace
+    if ($LASTEXITCODE -ne 0) { throw "The tests failed: nothing was released." }
 
     # The notes: CHANGELOG.md's Unreleased section becomes this version's.
     $changelog = Get-Content CHANGELOG.md -Raw

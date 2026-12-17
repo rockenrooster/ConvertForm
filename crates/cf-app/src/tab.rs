@@ -131,7 +131,8 @@ impl Tab {
         if self.is_running() {
             return;
         }
-        for (cancel, _) in &self.adding {
+        // Folders still being read stop, and what they found is not taken in.
+        for (cancel, _) in self.adding.drain(..) {
             cancel.store(true, Ordering::Relaxed);
         }
         self.files.clear();
@@ -292,5 +293,27 @@ impl Tab {
 
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_drops_files_still_being_added() {
+        let dir = std::env::temp_dir().join(format!("cf-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"not really").unwrap();
+        let mut tab = Tab::new(Kind::Image);
+        tab.add_paths(vec![dir.clone()]);
+        // The folder is read before Clear, and taken in after it.
+        while tab.adding.iter().any(|(_, handle)| !handle.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        tab.clear();
+        tab.poll();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(tab.files.is_empty() && !tab.is_adding());
     }
 }

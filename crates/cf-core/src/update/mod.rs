@@ -549,7 +549,8 @@ impl UpdateService {
     pub fn check(&self) -> Option<Arc<UpdateCheckResult>> {
         {
             let mut state = self.state.lock().ok()?;
-            if state.checking {
+            // Not during a download either: the result is what the downloaded installer is checked against.
+            if state.checking || state.downloading {
                 return None;
             }
             state.checking = true;
@@ -1084,6 +1085,15 @@ mod tests {
         assert_eq!(service.download_latest().expect_err("no check").message, "Check for updates before downloading.");
         assert!(!service.is_checking() && !service.is_downloading() && !service.is_update_available());
         assert!(service.install_downloaded_update(Path::new("C:\\no\\such\\setup.exe")).is_err());
+    }
+
+    #[test]
+    fn no_check_while_an_update_downloads() {
+        // A check then would replace the result the download is verified against.
+        let service = UpdateService::new(Version([0, 2, 0, 0]));
+        service.update_state(|state| state.downloading = true);
+        assert!(service.check().is_none());
+        assert!(service.last_result().is_none());
     }
 
     /// Against the real GitHub release: `cargo test -- --ignored live_release`. An old version must

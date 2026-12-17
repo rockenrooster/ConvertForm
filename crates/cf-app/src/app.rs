@@ -628,7 +628,7 @@ impl App {
                         theme::hint(ui, &format!("Version {VERSION}  ·  {status}"));
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(!checking, egui::Button::new("Check for updates now")).clicked() {
+                            if ui.add_enabled(!checking && !self.installing, egui::Button::new("Check for updates now")).clicked() {
                                 let updater = Arc::clone(&self.updater);
                                 std::thread::spawn(move || updater.check());
                                 self.update_later = false;

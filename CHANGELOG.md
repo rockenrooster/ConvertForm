@@ -4,6 +4,21 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- A damaged or giant picture (over 1,000 megapixels, or an output that large) is refused with a message instead of
+  closing ConvertForm.
+- A JPEG with a damaged header no longer makes the JPEGs after it fail too ("two SOI markers").
+- "Remove location (GPS)" also takes the location out of XMP (written by Lightroom, Photoshop and drones), not only
+  out of EXIF.
+- WebM: audio WebM cannot hold is encoded as Opus (it was AAC, which failed), and copying H.264 or H.265 video into
+  WebM says what to choose instead of failing with FFmpeg's error.
+- Clear while folders are still being read no longer brings their files back.
+- Resizing by a percentage gives the exact size (70 % of 1000 pixels gave 699).
+- GIF: big bright pictures (about 7 megapixels and up) get the palette they should.
+- Animated JPEG XL: the first frame is converted, not the last, and the others no longer take memory.
+- One unreadable value in settings.json (a hand edit) now resets only that setting; the file is kept as
+  settings.bad.json.
+- "Check for updates now" waits while an update downloads.
+
 ## 0.1.0.7
 
 - Updates install with one click: a bar under the header offers Install now (ConvertForm closes, updates itself and

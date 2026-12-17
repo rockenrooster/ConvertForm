@@ -25,6 +25,9 @@
 extern uint8_t *cf_rust_alloc(size_t size);
 extern void cf_rust_free(uint8_t *p, size_t size);
 
+/* Pictures over this many pixels are refused before any pixels are allocated (MAX_PIXELS in cf-core's image module). */
+#define CF_MAX_PIXELS 1000000000ull
+
 static void set_err(char *err, size_t errlen, const char *fmt, const char *detail) {
     if (err && errlen) {
         snprintf(err, errlen, fmt, detail ? detail : "");
@@ -578,6 +581,10 @@ int cf_jxl_decode(const uint8_t *data, size_t size, int threads, CfImage *out, c
             goto done;
         } else if (status == JXL_DEC_BASIC_INFO) {
             if (JxlDecoderGetBasicInfo(decoder, &info) != JXL_DEC_SUCCESS) goto done;
+            if ((uint64_t)info.xsize * info.ysize > CF_MAX_PIXELS) {
+                set_err(err, errlen, "The picture is too large: over the 1000 MP ConvertForm handles.%s", NULL);
+                goto done;
+            }
             out->width = info.xsize;
             out->height = info.ysize;
             out->channels = info.alpha_bits ? 4 : (info.num_color_channels == 1 ? 1 : 3);
@@ -601,7 +608,8 @@ int cf_jxl_decode(const uint8_t *data, size_t size, int threads, CfImage *out, c
             out->pixels_size = buffer_size;
             if (!out->pixels || JxlDecoderSetImageOutBuffer(decoder, &format, out->pixels, buffer_size) != JXL_DEC_SUCCESS) goto done;
         } else if (status == JXL_DEC_FULL_IMAGE) {
-            /* a still image: done with pixels; keep going to JXL_DEC_SUCCESS */
+            /* The first frame. An animation's later ones are not needed (each would want a buffer of its own). */
+            break;
         } else if (status == JXL_DEC_SUCCESS) {
             break;
         }

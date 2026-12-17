@@ -405,3 +405,86 @@ pub mod jxl {
         Ok(take_malloc(out, size))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{c_int, c_void};
+
+    /// An 8x8 animation of a red frame, then a blue one, from libjxl's encoder called directly.
+    fn red_then_blue_jxl() -> Vec<u8> {
+        #[repr(C)]
+        struct PixelFormat {
+            channels: u32,
+            data_type: u32,
+            endianness: u32,
+            align: usize,
+        }
+        unsafe extern "C" {
+            fn JxlEncoderCreate(memory_manager: *const c_void) -> *mut c_void;
+            fn JxlEncoderDestroy(encoder: *mut c_void);
+            fn JxlEncoderInitBasicInfo(info: *mut u32);
+            fn JxlEncoderSetBasicInfo(encoder: *mut c_void, info: *const u32) -> c_int;
+            fn JxlEncoderFrameSettingsCreate(encoder: *mut c_void, source: *const c_void) -> *mut c_void;
+            fn JxlEncoderInitFrameHeader(header: *mut u32);
+            fn JxlEncoderSetFrameHeader(settings: *mut c_void, header: *const u32) -> c_int;
+            fn JxlEncoderAddImageFrame(settings: *mut c_void, format: *const PixelFormat, buffer: *const u8, size: usize) -> c_int;
+            fn JxlEncoderCloseInput(encoder: *mut c_void);
+            fn JxlEncoderProcessOutput(encoder: *mut c_void, next: *mut *mut u8, avail: *mut usize) -> c_int;
+        }
+        // JxlBasicInfo: 26 four-byte fields, then 100 bytes of padding. JxlFrameHeader: 14 four-byte fields.
+        let mut info = [0u32; 51];
+        let mut header = [0u32; 14];
+        let format = PixelFormat { channels: 3, data_type: 2, endianness: 0, align: 0 }; // JXL_TYPE_UINT8, native
+        let mut out = vec![0u8; 1 << 16];
+        unsafe {
+            let encoder = JxlEncoderCreate(std::ptr::null());
+            JxlEncoderInitBasicInfo(info.as_mut_ptr());
+            // xsize, ysize, bits_per_sample, have_animation, num_color_channels, ticks per second (10/1)
+            (info[1], info[2], info[3], info[11], info[13], info[20], info[21]) = (8, 8, 8, 1, 3, 10, 1);
+            assert_eq!(JxlEncoderSetBasicInfo(encoder, info.as_ptr()), 0);
+            let settings = JxlEncoderFrameSettingsCreate(encoder, std::ptr::null());
+            JxlEncoderInitFrameHeader(header.as_mut_ptr());
+            header[0] = 1; // shown for one tick
+            for color in [[255u8, 0, 0], [0, 0, 255]] {
+                assert_eq!(JxlEncoderSetFrameHeader(settings, header.as_ptr()), 0);
+                let pixels = color.repeat(64);
+                assert_eq!(JxlEncoderAddImageFrame(settings, &format, pixels.as_ptr(), pixels.len()), 0);
+            }
+            JxlEncoderCloseInput(encoder);
+            let (mut next, mut avail) = (out.as_mut_ptr(), out.len());
+            assert_eq!(JxlEncoderProcessOutput(encoder, &mut next, &mut avail), 0);
+            out.truncate(out.len() - avail);
+            JxlEncoderDestroy(encoder);
+        }
+        out
+    }
+
+    #[test]
+    fn an_animated_jpeg_xl_gives_its_first_frame() {
+        let image = super::jxl::decode(&red_then_blue_jxl(), 1).unwrap();
+        assert_eq!((image.width, image.height, image.channels), (8, 8, 3));
+        let [r, g, b] = [image.pixels[0], image.pixels[1], image.pixels[2]];
+        assert!(r > 200 && g < 50 && b < 50, "the first frame is red: {r} {g} {b}");
+    }
+
+    #[test]
+    fn a_failed_jpeg_header_does_not_spoil_the_next_one() {
+        let options = super::jpeg::EncodeOptions { quality: 90, subsampling: super::jpeg::TJSAMP_420, progressive: false, optimize: false };
+        let good = super::jpeg::encode(&[128u8; 16 * 16 * 3], 16, 16, 3, &options, None).unwrap();
+        let mut bad = good.clone();
+        let mut sof = 2;
+        while bad[sof + 1] != 0xC0 {
+            sof += 2 + u16::from_be_bytes([bad[sof + 2], bad[sof + 3]]) as usize;
+        }
+        bad[sof + 5..sof + 9].fill(0xFF); // 65,535 x 65,535: more than libjpeg takes
+        assert!(super::jpeg::read_header(&bad).is_err());
+        assert_eq!(super::jpeg::read_header(&good).map(|h| h.width), Ok(16));
+    }
+
+    #[test]
+    fn a_jpeg_xl_claiming_a_huge_size_is_refused() {
+        // Only a header: 2^30 x 2^30 pixels, default metadata.
+        let error = super::jxl::decode(&[0xFF, 0x0A, 0xFE, 0xFF, 0xFF, 0xFF, 0x33, 0, 0, 0], 1).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+    }
+}

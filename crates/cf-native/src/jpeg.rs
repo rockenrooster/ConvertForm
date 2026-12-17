@@ -126,7 +126,13 @@ fn with_handle<T>(compress: bool, work: impl FnOnce(TjHandle) -> Result<T>) -> R
             *cell = Some(Handle(handle));
         }
         let handle = cell.as_ref().map(|h| h.0).unwrap_or(null_mut());
-        work(handle)
+        let result = work(handle);
+        // A failure can leave libjpeg partway into a file, and every later one on this thread would fail ("two SOI
+        // markers"): the next call gets a new handle.
+        if result.is_err() {
+            *cell = None;
+        }
+        result
     })
 }
 

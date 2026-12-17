@@ -56,6 +56,14 @@ impl Container {
         }
     }
 
+    /// The source video codec can be copied into this container as it is.
+    fn allows_video_stream(self, codec: &str) -> bool {
+        match self {
+            Container::Webm => matches!(codec, "vp8" | "vp9" | "av1"),
+            _ => true,
+        }
+    }
+
     /// The source audio codec can go into this container as it is.
     fn allows_audio(self, codec: &str) -> bool {
         match self {
@@ -737,7 +745,14 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     push(&mut a, &["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-progress", "pipe:1", "-stats_period", "0.5"]);
     let video = info.video();
     let codec = if video.is_none() { VideoCodec::Copy } else { options.codec };
-    if !options.container.allows_video(codec) && codec != VideoCodec::Copy {
+    if codec == VideoCodec::Copy {
+        if let Some(v) = video
+            && !options.container.allows_video_stream(&v.codec)
+        {
+            let what = media::codec_name(&v.codec);
+            return Err(Error::msg(format!("{} cannot hold {what} as it is: copy it into MKV or MP4, or encode AV1/VP9 for WebM.", options.container.label())));
+        }
+    } else if !options.container.allows_video(codec) {
         return Err(Error::msg(format!("{} cannot hold {}: choose MKV or MP4, or AV1/VP9 for WebM.", options.container.label(), codec.label())));
     }
     let encoder = options.accel.encoder(codec).ok_or_else(|| Error::msg(format!("{} has no {} encoder.", options.accel.label(), codec.label())))?;
@@ -976,22 +991,23 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
         }
     }
 
-    // Audio
+    // Audio. WebM holds only Opus and Vorbis.
+    let webm = options.container == Container::Webm;
+    let fallback = if webm { AudioCodecChoice::Opus } else { AudioCodecChoice::Aac };
+    let mut wanted = options.audio_codec;
+    if webm && !audio.is_empty() && matches!(wanted, AudioCodecChoice::Aac | AudioCodecChoice::Ac3 | AudioCodecChoice::Mp3 | AudioCodecChoice::Flac) {
+        notes.push(format!("{} cannot go into WebM: the audio was encoded as Opus.", wanted.label()));
+        wanted = AudioCodecChoice::Opus;
+    }
     for (i, s) in audio.iter().enumerate() {
         let n = i.to_string();
         let copy_ok = options.container.allows_audio(&s.codec) && options.mixdown == Mixdown::Keep;
-        let choice = match options.audio_codec {
+        let choice = match wanted {
             AudioCodecChoice::Auto if copy_ok => AudioCodecChoice::Copy,
-            AudioCodecChoice::Auto => {
-                if options.container == Container::Webm {
-                    AudioCodecChoice::Opus
-                } else {
-                    AudioCodecChoice::Aac
-                }
-            }
+            AudioCodecChoice::Auto => fallback,
             AudioCodecChoice::Copy if !options.container.allows_audio(&s.codec) => {
-                notes.push(format!("{} audio cannot go into {}: encoded as AAC.", media::codec_name(&s.codec), options.container.label()));
-                AudioCodecChoice::Aac
+                notes.push(format!("{} audio cannot go into {}: encoded as {}.", media::codec_name(&s.codec), options.container.label(), fallback.label()));
+                fallback
             }
             other => other,
         };
@@ -1305,6 +1321,22 @@ mod tests {
 
     fn joined(plan: &Plan) -> String {
         plan.args.join(" ")
+    }
+
+    #[test]
+    fn webm_gets_only_what_it_can_hold() {
+        let webm = VideoOptions { container: Container::Webm, codec: VideoCodec::Vp9, ..Preset::Balanced.options() };
+        for audio_codec in [AudioCodecChoice::Copy, AudioCodecChoice::Aac, AudioCodecChoice::Flac] {
+            let options = VideoOptions { audio_codec, ..webm.clone() };
+            let plan = plan(Path::new("in.mkv"), Path::new("out.webm"), &info_1080p(), &options, None, 8).unwrap();
+            let args = joined(&plan);
+            assert!(args.contains("-c:a:0 libopus") && args.contains("-c:a:1 libopus"), "{audio_codec:?}: {args}");
+            assert!(!plan.notes.is_empty(), "{audio_codec:?}: the change is told");
+        }
+        // H.264 copied as it is cannot go into WebM either: a clear message, not FFmpeg's.
+        let copy = VideoOptions { codec: VideoCodec::Copy, ..webm };
+        let Err(error) = plan(Path::new("in.mkv"), Path::new("out.webm"), &info_1080p(), &copy, None, 8) else { panic!("H.264 was copied into WebM") };
+        assert!(error.to_string().contains("WebM"), "{error}");
     }
 
     #[test]

@@ -96,7 +96,11 @@ impl Cube {
             if low.weight == 0 || high.weight == 0 {
                 continue;
             }
-            let score = |v: Moment| ((v.r * v.r + v.g * v.g + v.b * v.b) as f64) / v.weight as f64;
+            // In f64, as in `variance`: squared i64 sums overflow from about 7 MP of white.
+            let score = |v: Moment| {
+                let (r, g, b) = (v.r as f64, v.g as f64, v.b as f64);
+                (r * r + g * g + b * b) / v.weight as f64
+            };
             let gain = score(low) + score(high);
             if best.is_none_or(|(_, g)| gain > g) {
                 best = Some((pos, gain));
@@ -258,6 +262,16 @@ pub fn remap_with(pixels: &[u8], channels: usize, width: usize, height: usize, p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn big_bright_pictures_keep_their_colors() {
+        // 7 million white pixels: the squared sums pass i64 from about 6.9 MP of white.
+        let mut pixels = vec![255u8; 7_000_000 * 3];
+        pixels[..3000].fill(0);
+        let mut found = palette(&pixels, 3, 256);
+        found.sort();
+        assert_eq!(found, vec![[0, 0, 0], [255, 255, 255]]);
+    }
 
     #[test]
     fn few_colors_are_kept_exactly() {
