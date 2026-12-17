@@ -1,5 +1,5 @@
-# Packs the native libraries vcpkg built (vcpkg_installed\x64-windows-static-release: headers, static libraries without
-# their debug information, pkg-config files and the exported ffmpeg program sources) into one zip for CI, and pins it in
+# Packs the native libraries vcpkg built (vcpkg_installed\x64-windows-static-release: headers, static libraries,
+# pkg-config files and the exported ffmpeg program sources) into one zip for CI, and pins it in
 # vcpkg\native.lock. Run after `build.ps1 -Deps` whenever vcpkg.json, vcpkg-configuration.json, an overlay port or the
 # triplet changes, then upload the zip as the asset of a release tagged native-<hash> (not a v... tag: installed copies
 # never see it as an update):
@@ -12,8 +12,9 @@ $triplet = "x64-windows-static-release"
 $installed = Join-Path $root "vcpkg_installed\$triplet"
 if (!(Test-Path (Join-Path $installed "share\ffmpeg\fftools-src\sources.txt"))) { throw "Build the native libraries first: .\build.ps1 -Deps" }
 
-# The bundle is named after what produced it: the manifest, the registry baseline, the overlay ports and triplet.
-$inputs = @("vcpkg.json", "vcpkg-configuration.json" | ForEach-Object { Join-Path $root $_ }) + @(Get-ChildItem (Join-Path $root "vcpkg\ports"), (Join-Path $root "vcpkg\triplets") -Recurse -File | Sort-Object FullName | ForEach-Object FullName)
+# The bundle is named after what produced it: the manifest, the registry baseline, the overlay ports and triplet, and
+# this script.
+$inputs = @("vcpkg.json", "vcpkg-configuration.json" | ForEach-Object { Join-Path $root $_ }) + @(Get-ChildItem (Join-Path $root "vcpkg\ports"), (Join-Path $root "vcpkg\triplets") -Recurse -File | Sort-Object FullName | ForEach-Object FullName) + @($PSCommandPath)
 $sha = [Security.Cryptography.SHA256]::Create()
 $all = New-Object IO.MemoryStream
 foreach ($file in $inputs) { $bytes = [IO.File]::ReadAllBytes($file); $all.Write($bytes, 0, $bytes.Length) }
@@ -28,25 +29,33 @@ Copy-Item (Join-Path $installed "lib\pkgconfig") (Join-Path $dest "lib") -Recurs
 New-Item -ItemType Directory -Force (Join-Path $dest "share\ffmpeg") | Out-Null
 Copy-Item (Join-Path $installed "share\ffmpeg\fftools-src") (Join-Path $dest "share\ffmpeg") -Recurse
 
-# Static libraries and objects without debug sections (llvm-objcopy handles COFF archives); about a tenth of the
-# size, and no build tool's location (clang's debug information names the compiler's path).
+function Test-UserPath([string]$path) {
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+    foreach ($userPath in @($env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/'))) {
+        if ($text.IndexOf($userPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $userPath }
+    }
+}
+
+# Debug sections come out only of what names this PC's user folder: clang's debug information names the compiler's
+# path (FFmpeg). Everything else goes in as built: llvm-objcopy --strip-debug damages MSVC-built objects (with a
+# stripped libjxl, CI decoded every JPEG XL picture to garbage).
 $objcopy = (Get-Command llvm-objcopy.exe -ErrorAction SilentlyContinue).Source
 if (!$objcopy) { throw "llvm-objcopy.exe is needed on PATH (LLVM or llvm-mingw)." }
 foreach ($lib in Get-ChildItem (Join-Path $installed "lib") -Filter *.lib) {
-    & $objcopy --strip-debug $lib.FullName (Join-Path $dest "lib\$($lib.Name)")
+    $to = Join-Path $dest "lib\$($lib.Name)"
+    if (!(Test-UserPath $lib.FullName)) { Copy-Item $lib.FullName $to; continue }
+    & $objcopy --strip-debug $lib.FullName $to
     if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed on $($lib.Name)" }
 }
 foreach ($object in Get-ChildItem (Join-Path $dest "share\ffmpeg\fftools-src") -Recurse -Filter *.o) {
+    if (!(Test-UserPath $object.FullName)) { continue }
     & $objcopy --strip-debug $object.FullName
     if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed on $($object.Name)" }
 }
 
 # Published as it is: nothing in it may name this PC's user folder.
 foreach ($file in Get-ChildItem $stage -Recurse -File) {
-    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName))
-    foreach ($userPath in @($env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/'))) {
-        if ($text.IndexOf($userPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$($file.Name) contains the path $($userPath); rebuild the native libraries (build.ps1 -Deps)." }
-    }
+    if ($userPath = Test-UserPath $file.FullName) { throw "$($file.Name) contains the path $userPath; rebuild the native libraries (build.ps1 -Deps)." }
 }
 
 $artifacts = Join-Path $root "artifacts"

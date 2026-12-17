@@ -461,13 +461,10 @@ mod tests {
 
     #[test]
     fn an_animated_jpeg_xl_gives_its_first_frame() {
-        let file = red_then_blue_jxl();
-        let image = super::jxl::decode(&file, 1).unwrap();
+        let image = super::jxl::decode(&red_then_blue_jxl(), 1).unwrap();
         assert_eq!((image.width, image.height, image.channels), (8, 8, 3));
         let [r, g, b] = [image.pixels[0], image.pixels[1], image.pixels[2]];
-        let file: String = file.iter().map(|b| format!("{b:02x}")).collect();
-        let cpu = (std::arch::is_x86_feature_detected!("avx2"), std::arch::is_x86_feature_detected!("avx512f"));
-        assert!(r > 200 && g < 50 && b < 50, "the first frame is red: {r} {g} {b} (AVX2, AVX-512: {cpu:?}; file {file})");
+        assert!(r > 200 && g < 50 && b < 50, "the first frame is red: {r} {g} {b}");
     }
 
     #[test]
