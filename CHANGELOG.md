@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.9
+
 - HEIC photos convert about twice as fast (batches of 48: 2.3 times to JPEG, 1.6 times to WebP).
 - Videos with text subtitles convert to MP4 and MOV. ConvertForm's FFmpeg lacked the subtitle encoder they need, and
   every such file failed.
