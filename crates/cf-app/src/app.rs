@@ -952,7 +952,8 @@ impl eframe::App for App {
         self.screenshot_step(ctx);
         if self.any_running() || self.tabs.iter().any(Tab::is_adding) || !self.scans.is_empty() || self.updater.is_downloading() || self.installing {
             ctx.request_repaint_after(Duration::from_millis(150));
-        } else if !video_gpus_known() {
+        } else if !video_gpus_known() || self.settings != self.saved_settings {
+            // Settings changed right after a save would otherwise wait for the next mouse move to be saved.
             ctx.request_repaint_after(Duration::from_millis(500));
         }
     }

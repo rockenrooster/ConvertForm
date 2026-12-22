@@ -66,4 +66,6 @@ END
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+    // Windows' DLLs from System32 only, not from beside the exe: the portable one is run from download folders.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }
