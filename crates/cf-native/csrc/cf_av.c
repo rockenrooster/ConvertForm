@@ -1,4 +1,4 @@
-/* FFmpeg in process: media facts (JSON), audio transcoding, loudness measurement, thumbnails. See cf_native.h.
+/* FFmpeg in process: media facts (JSON), audio transcoding, loudness measurement, odd TIFFs. See cf_native.h.
  * Video conversion runs the ffmpeg program itself in worker processes (fftools, cf_ffmpeg_main). */
 #include "cf_native.h"
 
@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <math.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
@@ -18,6 +20,7 @@
 #include <libavutil/display.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 
@@ -116,7 +119,7 @@ static void json_kv_int(Json *j, const char *key, int64_t value) {
 
 static void json_kv_num(Json *j, const char *key, double value) {
     char text[48];
-    snprintf(text, sizeof(text), "%.6f", value);
+    snprintf(text, sizeof(text), "%.6f", isfinite(value) ? value : 0.0); /* JSON has no NaN (a broken rotation matrix) */
     json_key(j, key);
     json_lit(j, text);
     json_raw(j, ",", 1);
@@ -315,7 +318,11 @@ static int pick_layout(const AVCodecContext *enc, const AVChannelLayout *in, int
     else av_channel_layout_copy(&wanted, in);
     int count = 0;
     const AVChannelLayout *layouts = (const AVChannelLayout *)supported(enc, AV_CODEC_CONFIG_CHANNEL_LAYOUT, &count);
-    if (!layouts || count == 0) return av_channel_layout_copy(out, &wanted);
+    if (!layouts || count == 0) {
+        int ret = av_channel_layout_copy(out, &wanted);
+        av_channel_layout_uninit(&wanted);
+        return ret;
+    }
     for (int i = 0; i < count; i++) {
         if (!av_channel_layout_compare(&layouts[i], &wanted)) {
             av_channel_layout_uninit(&wanted);
@@ -884,87 +891,83 @@ int cf_audio_measure(const char *input, int threads, CfProgressFn progress, void
     return canceled ? 1 : 0;
 }
 
-/* ------------------------------------------------------------------------------------------------ thumbnail */
+/* ---------------------------------------------------------------------------------------------- TIFF by FFmpeg */
 
-int cf_av_thumbnail(const char *path, double at_fraction, uint32_t max_w, uint32_t max_h, CfImage *out, char *err, size_t errlen) {
+/* Leaves in the first directory only the tags that say how the picture is stored: told to report damage, FFmpeg takes
+ * every tag it does not know for some. */
+static void tiff_needed_tags(uint8_t *tiff, size_t size) {
+    static const uint16_t needed[] = {
+        0x100, 0x101, 0x102, 0x103, 0x106, 0x10A, 0x111, 0x115, 0x116, 0x117, /* size, bits, compression, colors, strips */
+        0x11C, 0x124, 0x125, 0x13D, 0x140, 0x142, 0x143, 0x144, 0x145, 0x212, /* planes, faxes, predictor, palette, tiles, chroma */
+    };
+    if (size < 8) return;
+    int le = tiff[0] == 'I';
+    size_t at = le ? AV_RL32(tiff + 4) : AV_RB32(tiff + 4);
+    if (at > size - 2) return;
+    uint8_t *entries = tiff + at + 2;
+    unsigned count = le ? AV_RL16(tiff + at) : AV_RB16(tiff + at), left = 0;
+    if ((size_t)count * 12 > size - at - 2) return;
+    for (unsigned i = 0; i < count; i++) {
+        unsigned tag = le ? AV_RL16(entries + 12 * i) : AV_RB16(entries + 12 * i);
+        for (size_t k = 0; k < FF_ARRAY_ELEMS(needed); k++) {
+            if (needed[k] != tag) continue;
+            memmove(entries + 12 * left++, entries + 12 * i, 12);
+            break;
+        }
+    }
+    if (le) AV_WL16(tiff + at, left);
+    else AV_WB16(tiff + at, left);
+}
+
+int cf_tiff_decode(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen) {
+    (void)threads;
     memset(out, 0, sizeof(*out));
-    AVFormatContext *fmt = NULL;
-    AVCodecContext *dec = NULL;
-    AVPacket *packet = NULL;
-    AVFrame *frame = NULL;
-    struct SwsContext *sws = NULL;
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_TIFF);
+    AVCodecContext *dec = codec ? avcodec_alloc_context3(codec) : NULL;
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc(), *plain = av_frame_alloc();
+    struct SwsContext *sws = sws_alloc_context();
     int rc = -1;
-    if (avformat_open_input(&fmt, path, NULL, NULL) < 0 || avformat_find_stream_info(fmt, NULL) < 0) {
-        set_err(err, errlen, "Not a readable media file.");
-        goto done;
+    set_err(err, errlen, "TIFF: the picture is damaged, or of a kind that is not supported.");
+    if (!dec || !packet || !frame || !plain || !sws || size > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE) goto done;
+    dec->max_pixels = 1000000000; /* MAX_PIXELS in cf-core's image module */
+    dec->err_recognition = AV_EF_EXPLODE; /* or what does not decode is left black */
+    if (avcodec_open2(dec, codec, NULL) < 0 || av_new_packet(packet, (int)size) < 0) goto done;
+    memcpy(packet->data, data, size);
+    tiff_needed_tags(packet->data, size);
+    if (avcodec_send_packet(dec, packet) < 0) goto done;
+    avcodec_send_packet(dec, NULL);
+    if (avcodec_receive_frame(dec, frame) < 0) goto done;
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(frame->format);
+    if (!format) goto done;
+    int palette = (format->flags & AV_PIX_FMT_FLAG_PAL) != 0;
+    int alpha = !palette && (format->flags & AV_PIX_FMT_FLAG_ALPHA), gray = !palette && format->nb_components <= 2;
+    if (!gray && !palette && !(format->flags & AV_PIX_FMT_FLAG_RGB)) { /* TIFF's YCbCr is JPEG's, unless it says otherwise */
+        frame->color_range = AVCOL_RANGE_JPEG;
+        frame->colorspace = AVCOL_SPC_SMPTE170M;
     }
-    const AVCodec *codec = NULL;
-    int index = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
-    if (index < 0 || !codec) {
-        set_err(err, errlen, "No picture in this file.");
-        goto done;
-    }
-    AVStream *st = fmt->streams[index];
-    for (unsigned i = 0; i < fmt->nb_streams; i++)
-        if ((int)i != index) fmt->streams[i]->discard = AVDISCARD_ALL;
-    dec = avcodec_alloc_context3(codec);
-    avcodec_parameters_to_context(dec, st->codecpar);
-    dec->pkt_timebase = st->time_base;
-    dec->thread_count = 2;
-    if (avcodec_open2(dec, codec, NULL) < 0) goto done;
-    int attached = (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
-    if (!attached && fmt->duration > 0 && at_fraction > 0) {
-        int64_t ts = (int64_t)(fmt->duration * at_fraction) + (fmt->start_time != AV_NOPTS_VALUE ? fmt->start_time : 0);
-        av_seek_frame(fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
-    }
-    packet = av_packet_alloc();
-    frame = av_frame_alloc();
-    int got = 0;
-    if (attached) {
-        if (avcodec_send_packet(dec, &st->attached_pic) >= 0 && avcodec_receive_frame(dec, frame) >= 0) got = 1;
-    } else {
-        int reads = 0;
-        while (!got && av_read_frame(fmt, packet) >= 0 && reads++ < 2000) {
-            if (packet->stream_index == index && avcodec_send_packet(dec, packet) >= 0)
-                if (avcodec_receive_frame(dec, frame) >= 0) got = 1;
-            av_packet_unref(packet);
-        }
-        if (!got) {
-            avcodec_send_packet(dec, NULL);
-            if (avcodec_receive_frame(dec, frame) >= 0) got = 1;
-        }
-    }
-    if (!got) {
-        set_err(err, errlen, "No picture could be decoded.");
-        goto done;
-    }
-    double sar = frame->sample_aspect_ratio.num > 0 ? av_q2d(frame->sample_aspect_ratio) : 1.0;
-    double w = frame->width * sar, h = frame->height;
-    double scale = 1.0;
-    if (max_w && w > max_w) scale = max_w / w;
-    if (max_h && h * scale > max_h) scale = max_h / h;
-    int tw = (int)(w * scale + 0.5), th = (int)(h * scale + 0.5);
-    if (tw < 1) tw = 1;
-    if (th < 1) th = 1;
-    sws = sws_getContext(frame->width, frame->height, (enum AVPixelFormat)frame->format, tw, th, AV_PIX_FMT_RGBA, SWS_BICUBIC, NULL, NULL, NULL);
-    if (!sws) goto done;
-    out->pixels_size = (size_t)tw * th * 4;
+    out->channels = alpha ? 4 : gray ? 1 : 3;
+    plain->format = alpha ? AV_PIX_FMT_RGBA : gray ? AV_PIX_FMT_GRAY8 : AV_PIX_FMT_RGB24;
+    plain->width = frame->width;
+    plain->height = frame->height;
+    plain->color_range = AVCOL_RANGE_JPEG;
+    sws->flags = SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT;
+    if (av_frame_get_buffer(plain, 0) < 0 || sws_scale_frame(sws, plain, frame) < 0) goto done;
+    size_t row = (size_t)plain->width * out->channels;
+    out->pixels_size = row * (size_t)plain->height;
     out->pixels = cf_rust_alloc(out->pixels_size);
     if (!out->pixels) goto done;
-    uint8_t *dst[4] = {out->pixels, NULL, NULL, NULL};
-    int dst_stride[4] = {tw * 4, 0, 0, 0};
-    sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, dst, dst_stride);
-    out->width = (uint32_t)tw;
-    out->height = (uint32_t)th;
-    out->channels = 4;
+    for (int y = 0; y < plain->height; y++) memcpy(out->pixels + row * (size_t)y, plain->data[0] + (ptrdiff_t)plain->linesize[0] * y, row);
+    out->width = (uint32_t)plain->width;
+    out->height = (uint32_t)plain->height;
     out->orientation = 1;
     rc = 0;
 done:
     if (rc != 0) cf_image_free(out);
-    sws_freeContext(sws);
+    sws_free_context(&sws);
     av_frame_free(&frame);
+    av_frame_free(&plain);
     av_packet_free(&packet);
     avcodec_free_context(&dec);
-    avformat_close_input(&fmt);
     return rc;
 }

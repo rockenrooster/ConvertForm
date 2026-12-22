@@ -206,6 +206,9 @@ pub fn images(ui: &mut egui::Ui, o: &mut ImageOptions) -> bool {
                 label(ui, "Effort");
                 slider(ui, egui::Slider::new(&mut o.webp_effort, 0..=6)).on_hover_text("Higher: smaller files, slower.");
                 ui.end_row();
+                ui.label("");
+                theme::hint(ui, "2: nearly 3 times as fast as 4, files 4% larger. 6: 3% smaller, a quarter slower.");
+                ui.end_row();
             }
             OutputFormat::Png => {
                 label(ui, "Compression");
@@ -468,13 +471,43 @@ fn bitrate_row(ui: &mut egui::Ui, bitrate: &mut u32, choices: &[u32]) {
 
 // ------------------------------------------------------------------------------------------------------------- video
 
+/// A newly picked codec starts at its usual quality, on an encoder that has it, in a container that holds it.
+fn codec_picked(o: &mut VideoOptions) {
+    if o.accel.encoder(o.codec).is_none() {
+        o.accel = Accel::Cpu;
+    }
+    o.quality = o.codec.quality_range(o.accel).2;
+    if !o.container.allows_video(o.codec) {
+        o.container = Container::Mp4;
+    }
+}
+
+/// A newly picked container gets a codec it holds.
+fn container_picked(o: &mut VideoOptions) {
+    if !o.container.allows_video(o.codec) {
+        o.codec = if o.container == Container::Webm { VideoCodec::Av1 } else { VideoCodec::H265 };
+        codec_picked(o);
+    }
+}
+
 pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bool {
     let before = (o.clone(), *preset);
     theme::section(ui, "Preset");
     theme::card(ui, |ui| {
         let items: Vec<(Preset, String)> = Preset::ALL.iter().map(|p| (*p, p.label().to_string())).collect();
         if combo(ui, "video-preset", preset, &items) {
-            *o = preset.options();
+            // A preset says how to encode. What is about these files (the range, a turn) or this PC stays.
+            *o = VideoOptions {
+                start: o.start,
+                end: o.end,
+                rotate: o.rotate,
+                flip: o.flip,
+                grayscale: o.grayscale,
+                parallel: o.parallel,
+                gpu_decode: o.gpu_decode,
+                extra_args: std::mem::take(&mut o.extra_args),
+                ..preset.options()
+            };
         }
         theme::hint(ui, preset.hint());
     });
@@ -483,13 +516,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
         label(ui, "Codec");
         let items: Vec<(VideoCodec, String)> = VideoCodec::ALL.iter().map(|c| (*c, c.label().to_string())).collect();
         if combo(ui, "video-codec", &mut o.codec, &items) {
-            if o.accel == Accel::Intel && o.codec == VideoCodec::Av1 {
-                o.accel = Accel::Cpu;
-            }
-            o.quality = o.codec.quality_range(o.accel).2;
-            if o.container == Container::Webm && !matches!(o.codec, VideoCodec::Av1 | VideoCodec::Vp9) {
-                o.container = Container::Mp4;
-            }
+            codec_picked(o);
         }
         ui.end_row();
         if o.codec != VideoCodec::Copy {
@@ -512,7 +539,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 ui.end_row();
             }
             label(ui, "Rate");
-            theme::segmented(ui, &mut o.rate_control, &[(RateControl::Quality, "Constant quality"), (RateControl::Bitrate, "Bitrate")]);
+            theme::segmented(ui, &mut o.rate_control, &[(RateControl::Quality, "Quality"), (RateControl::Bitrate, "Bitrate"), (RateControl::Size, "File size")]);
             ui.end_row();
             if o.rate_control == RateControl::Quality {
                 let (min, max, usual) = o.codec.quality_range(o.accel);
@@ -523,11 +550,19 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 ui.label("");
                 theme::hint(ui, "Lower number: higher quality, larger file.");
                 ui.end_row();
+            } else if o.rate_control == RateControl::Size {
+                label(ui, "At most");
+                ui.add(egui::DragValue::new(&mut o.target_mb).range(0.5..=100_000.0).speed(0.5).custom_formatter(|v, _| format!("{}", (v * 10.0).round() / 10.0)).suffix(" MB"))
+                    .on_hover_text("The size of each file: 10 MB for a Discord message, say.");
+                ui.end_row();
+                ui.label("");
+                theme::hint(ui, "Each file. The picture is made smaller when the size needs it.");
+                ui.end_row();
             } else {
                 label(ui, "Bitrate");
                 ui.add(egui::DragValue::new(&mut o.bitrate_kbps).range(100..=200_000).suffix(" kbps"));
                 ui.end_row();
-                if o.accel == Accel::Cpu {
+                if o.accel == Accel::Cpu && o.codec != VideoCodec::Av1 {
                     ui.label("");
                     ui.checkbox(&mut o.two_pass, "Two passes (exact average, slower)");
                     ui.end_row();
@@ -539,7 +574,7 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
                 o.speed = speed as u8;
             }
             ui.end_row();
-            if o.codec != VideoCodec::H264 {
+            if o.codec.can_be_ten_bit() {
                 ui.label("");
                 ui.checkbox(&mut o.ten_bit, "10-bit (no banding; keeps HDR)");
                 ui.end_row();
@@ -572,7 +607,9 @@ pub fn video(ui: &mut egui::Ui, preset: &mut Preset, o: &mut VideoOptions) -> bo
         }
         label(ui, "Container");
         let items: Vec<(Container, String)> = Container::ALL.iter().map(|c| (*c, c.label().to_string())).collect();
-        combo(ui, "video-container", &mut o.container, &items);
+        if combo(ui, "video-container", &mut o.container, &items) {
+            container_picked(o);
+        }
         ui.end_row();
     }));
     theme::section(ui, "Audio and subtitles");
@@ -716,7 +753,14 @@ pub fn destination(ui: &mut egui::Ui, kind: Kind, d: &mut Destination) -> bool {
             label(ui, "Name ends");
             text_box(ui, &mut d.name_suffix, "nothing added");
             ui.end_row();
+            if let Some(c) = cf_core::plan::bad_name_char(&d.name_suffix) {
+                ui.label("");
+                ui.label(RichText::new(format!("A file name cannot contain {c}")).color(theme::CAUTION).size(theme::SMALL));
+                ui.end_row();
+            }
         });
+        ui.checkbox(&mut d.only_smaller, "Keep the original if the result is larger")
+            .on_hover_text("The original is copied to the output folder instead (nothing is written beside the originals). A video that grows past its original is stopped early. Not where you cut, resize or remove something.");
     });
     *d != before
 }
@@ -734,4 +778,28 @@ pub fn column(ui: &mut egui::Ui, kind: Kind, settings: &mut Settings) -> bool {
     changed |= destination(ui, kind, settings.destination_mut(kind));
     ui.add_space(8.0);
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_and_container_fit_each_other() {
+        let mut o = VideoOptions { codec: VideoCodec::H265, container: Container::Mp4, accel: Accel::Intel, quality: 18.0, ..Default::default() };
+        // WebM does not hold H.265, and Intel's encoder does not make AV1.
+        o.container = Container::Webm;
+        container_picked(&mut o);
+        assert_eq!((o.codec, o.container, o.accel, o.quality), (VideoCodec::Av1, Container::Webm, Accel::Cpu, 32.0));
+        // MKV holds everything: nothing else moves.
+        o.container = Container::Mkv;
+        container_picked(&mut o);
+        assert_eq!((o.codec, o.quality), (VideoCodec::Av1, 32.0));
+        o.container = Container::Mov;
+        container_picked(&mut o);
+        assert_eq!((o.codec, o.container), (VideoCodec::H265, Container::Mov));
+        o.codec = VideoCodec::Vp9;
+        codec_picked(&mut o);
+        assert_eq!((o.codec, o.container), (VideoCodec::Vp9, Container::Mp4));
+    }
 }

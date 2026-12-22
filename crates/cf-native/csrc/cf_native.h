@@ -65,8 +65,23 @@ int cf_webp_encode_yuv420(const uint8_t *y, const uint8_t *u, const uint8_t *v, 
                           uint32_t uv_stride, const CfWebpOptions *options, const CfMeta *meta, uint8_t **out, size_t *out_size, char *err,
                           size_t errlen);
 
-/* HEIF / HEIC (libheif + libde265). Orientation (irot/imir) is applied by the decoder. */
+/* Animated WebP from whole RGBA frames: new, add each with its start time, finish with the end time, free. */
+typedef struct CfWebpAnim CfWebpAnim;
+CfWebpAnim *cf_webp_anim_new(uint32_t width, uint32_t height, int loops, const CfWebpOptions *options); /* loops: 0 = forever */
+int cf_webp_anim_add(CfWebpAnim *anim, const uint8_t *rgba, int start_ms);
+int cf_webp_anim_finish(CfWebpAnim *anim, int end_ms, uint8_t **out, size_t *out_size, char *err, size_t errlen);
+void cf_webp_anim_free(CfWebpAnim *anim);
+
+/* HEIF / HEIC (libheif with FFmpeg's HEVC decoder, then libde265). Orientation (irot/imir) is applied by the decoder. */
 int cf_heif_decode(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen);
+/* With one HEVC decoder: "ffmpeg" or "libde265" (NULL for the preferred one). */
+int cf_heif_decode_by(const char *decoder, const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen);
+/* The picture's own YCbCr planes when they are what JPEG stores; 1 when they are not. */
+int cf_heif_decode_planes(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen);
+/* Makes FFmpeg's HEVC decoder libheif's first choice (cf_hevc.c). */
+int cf_hevc_register(void);
+/* Whether the HEVC picture this thread decoded last was coded in full range. */
+int cf_hevc_full_range(void);
 int cf_heif_info(const uint8_t *data, size_t size, uint32_t *width, uint32_t *height);
 
 /* AVIF (libavif + dav1d). orientation carries irot/imir for the caller to apply. */
@@ -87,8 +102,9 @@ int cf_jxl_from_jpeg(const uint8_t *jpeg, size_t size, int effort, int threads, 
 /* FFmpeg: media facts as JSON (UTF-8 path). */
 int cf_av_probe_json(const char *path, char **json, char *err, size_t errlen);
 
-/* FFmpeg: an image from a video or a picture stream (cover art), scaled to fit max_w x max_h, RGBA. */
-int cf_av_thumbnail(const char *path, double at_fraction, uint32_t max_w, uint32_t max_h, CfImage *out, char *err, size_t errlen);
+/* A TIFF's first picture by FFmpeg's reader, which knows faxes, 1-bit scans, palettes and planes apart. The pixels alone:
+ * no orientation or metadata. JPEG inside TIFF would come out black: that is for the caller to keep away. */
+int cf_tiff_decode(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen);
 
 /* FFmpeg: one audio file to another. */
 typedef struct CfAudioJob {

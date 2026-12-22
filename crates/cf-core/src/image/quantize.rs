@@ -133,6 +133,47 @@ impl Cube {
     }
 }
 
+/// The picture's own colors and every pixel's index, when there are no more than `colors` (at most 256; 255 with clear
+/// pixels, whose index comes after the colors'): screenshots, drawings and pixel art lose nothing. A photo passes the
+/// limit within a few rows.
+pub fn exact(pixels: &[u8], channels: usize, colors: usize) -> Option<(Vec<[u8; 3]>, Vec<u8>)> {
+    const CLEAR: u8 = 255;
+    let mut palette: Vec<[u8; 3]> = Vec::with_capacity(colors);
+    let mut out = Vec::with_capacity(pixels.len() / channels);
+    // Open addressing, four times as many slots as colors: a color and its index plus one (0: a free slot).
+    let mut slots = [(0u32, 0u16); 1024];
+    let mut any_clear = false;
+    for p in pixels.chunks_exact(channels) {
+        if channels == 4 && p[3] < 128 {
+            any_clear = true;
+            out.push(CLEAR);
+            continue;
+        }
+        let color = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+        let mut at = (color.wrapping_mul(0x9E37_79B1) >> 22) as usize;
+        let index = loop {
+            match slots[at] {
+                (_, 0) => {
+                    if palette.len() == colors {
+                        return None;
+                    }
+                    palette.push([p[0], p[1], p[2]]);
+                    slots[at] = (color, palette.len() as u16);
+                    break palette.len() - 1;
+                }
+                (known, n) if known == color => break n as usize - 1,
+                _ => at = (at + 1) % slots.len(),
+            }
+        };
+        out.push(index as u8);
+    }
+    if any_clear {
+        let clear = palette.len() as u8;
+        out.iter_mut().filter(|i| **i == CLEAR).for_each(|i| *i = clear);
+    }
+    Some((palette, out))
+}
+
 /// A palette of at most `colors` colors for the opaque pixels (`alpha` below 128 counts as clear and is skipped).
 /// `pixels` has `channels` (3 or 4) bytes per pixel.
 pub fn palette(pixels: &[u8], channels: usize, colors: usize) -> Vec<[u8; 3]> {
@@ -271,6 +312,21 @@ mod tests {
         let mut found = palette(&pixels, 3, 256);
         found.sort();
         assert_eq!(found, vec![[0, 0, 0], [255, 255, 255]]);
+    }
+
+    #[test]
+    fn up_to_256_colors_are_kept_however_close() {
+        // 200 grays one step apart on every third pixel, each other pixel clear.
+        let gray = |i: usize| (i / 3 % 200) as u8;
+        let pixels: Vec<u8> = (0..3000).flat_map(|i| if i % 3 == 2 { [9, 9, 9, 0] } else { [gray(i), gray(i), gray(i), 255] }).collect();
+        let (palette, indexes) = exact(&pixels, 4, 255).unwrap();
+        assert_eq!(palette.len(), 200);
+        for (i, &index) in indexes.iter().enumerate() {
+            if i % 3 == 2 { assert_eq!(index, 200, "clear comes after the colors") } else { assert_eq!(palette[index as usize], [gray(i); 3]) }
+        }
+        let many: Vec<u8> = (0..257u32).flat_map(|i| [i as u8, (i >> 8) as u8, 7]).collect();
+        assert!(exact(&many, 3, 256).is_none());
+        assert_eq!(exact(&many[..256 * 3], 3, 256).unwrap().1, (0..=255).collect::<Vec<u8>>());
     }
 
     #[test]

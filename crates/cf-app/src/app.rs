@@ -48,6 +48,8 @@ pub struct App {
     update_error: Option<String>,
     /// Later: the update bar hides until the next start (or the next check from Settings).
     update_later: bool,
+    /// Which tabs were converting at the last look, to notice a batch's end.
+    was_running: [bool; 3],
     close_confirmed: bool,
     taskbar: Option<win::Taskbar>,
     logo: Option<egui::TextureHandle>,
@@ -102,6 +104,7 @@ impl App {
             update_download: None,
             update_error: None,
             update_later: false,
+            was_running: [false; 3],
             close_confirmed: false,
             taskbar: win::Taskbar::new(),
             logo,
@@ -250,11 +253,13 @@ impl App {
                 }
                 let running = tab.is_running();
                 let label = RichText::new(text).font(theme::semibold(14.0)).color(if selected { Color32::WHITE } else { theme::QUIET });
-                let button = egui::Button::new(label)
-                    .fill(if selected { accent.gamma_multiply(0.22) } else { Color32::TRANSPARENT })
-                    .stroke(egui::Stroke::new(1.0, if selected { accent } else { Color32::TRANSPARENT }))
-                    .corner_radius(16)
-                    .min_size(Vec2::new(96.0, 30.0));
+                let button = egui::Button::new(label).corner_radius(16).min_size(Vec2::new(96.0, 30.0));
+                // A fill of its own would hide the hover and pressed looks: only the open tab has one.
+                let button = if selected {
+                    button.fill(accent.gamma_multiply(0.22)).stroke(egui::Stroke::new(1.0, accent))
+                } else {
+                    button.frame_when_inactive(false)
+                };
                 let response = ui.add(button);
                 if running {
                     // A small dot in the tab's color: this tab is converting.
@@ -468,7 +473,7 @@ impl App {
                 parts.push(format!("{:.1} MB/s", mb / seconds));
                 if done > 0 && before > 0 {
                     let saved = (1.0 - after as f64 / before as f64) * 100.0;
-                    parts.push(format!("{} → {} ({}{saved:.0}%)", human_bytes(before), human_bytes(after), if saved >= 0.0 { "−" } else { "+" }).replace("−-", "+"));
+                    parts.push(format!("{} → {} ({}{:.0}%)", human_bytes(before), human_bytes(after), if saved >= 0.0 { "−" } else { "+" }, saved.abs()));
                 }
                 parts.push(human_duration(elapsed));
                 if running && progress > 0.02 && progress < 1.0 {
@@ -935,6 +940,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Dialog::CloseWhileRunning;
         }
+        // A batch that ends while another window is in front: the taskbar button flashes.
+        let running: [bool; 3] = std::array::from_fn(|i| self.tabs[i].is_running());
+        if self.was_running.iter().zip(&running).any(|(was, is)| *was && !is) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        self.was_running = running;
         self.finish_update(ctx);
         self.taskbar(frame);
         self.save_settings_if_changed();

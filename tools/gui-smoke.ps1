@@ -51,6 +51,17 @@ function Find-Named($root, [string]$Pattern, [double]$Seconds = 10, [string]$Typ
     return $null
 }
 
+# Whether the saved settings come to fulfil the condition (they are written a moment after a change).
+function Wait-Saved([scriptblock]$Condition) {
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 300
+        try { $saved = Get-Content (Join-Path $data "settings.json") -Raw | ConvertFrom-Json } catch { continue }
+        if (& $Condition $saved) { return $true }
+    } while ((Get-Date) -lt $deadline)
+    return $false
+}
+
 function Count-Named($root, [string]$Pattern) {
     @(Get-Elements $root | Where-Object { $_.Current.Name -match $Pattern }).Count
 }
@@ -97,6 +108,8 @@ $env:CONVERTFORM_DEV = $Dev
 $env:CONVERTFORM_FAKE_UPDATE = "9.9.9.9"
 $data = Join-Path $env:LOCALAPPDATA "ConvertForm-dev-$Dev"
 Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue
+# The window's own state (its size, which headers are open) is kept apart from the settings.
+Remove-Item (Join-Path $env:APPDATA "ConvertForm-dev-$Dev") -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $data | Out-Null
 $settings = [ordered]@{
     imported = $true
@@ -152,10 +165,18 @@ try {
     $mirror = Find-Named $window "^Mirror \(flip left to right\)$" 5
     Check ($null -ne $mirror -and (Toggle-State $mirror) -eq "Off") "Video, Advanced: Mirror is listed, off"
     [void](Click $mirror "Mirror")
-    Start-Sleep -Milliseconds 1500
-    $saved = Get-Content (Join-Path $data "settings.json") -Raw | ConvertFrom-Json
-    Check ($saved.video.options.flip -eq $true) "Video, Advanced: Mirror is saved when turned on"
+    Check (Wait-Saved { param($s) $s.video.options.flip -eq $true }) "Video, Advanced: Mirror is saved when turned on"
     [void](Click $mirror "Mirror")
+    # A file size instead of a quality, and the original where it is smaller.
+    [void](Click (Find-Named $window "^File size$" 5 "Button") "File size")
+    Check ($null -ne (Find-Named $window "^Each file\. The picture is made smaller" 5)) "Video: a file size can be asked for"
+    $keep = Find-Named $window "^Keep the original if the result is larger$" 5
+    Check ($null -ne $keep -and (Toggle-State $keep) -eq "Off") "Video: keeping smaller originals is offered, off"
+    [void](Click $keep "Keep the original")
+    Check (Wait-Saved { param($s) $s.video.options.rate_control -eq "Size" }) "Video: the file size is saved"
+    Check (Wait-Saved { param($s) $s.video.destination.only_smaller -eq $true }) "Video: keeping smaller originals is saved"
+    [void](Click $keep "Keep the original")
+    [void](Click (Find-Named $window "^Quality$" 5 "Button") "Quality")
 
     # Settings: the FLAC level is chosen only after the warning.
     [void](Click (Find-Named $window "^$Gear$" 5 "Button") "Settings")

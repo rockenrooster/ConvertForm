@@ -32,6 +32,7 @@ JPEG XL, PNG, TIFF, BMP, GIF and multi-size ICO out.
 - Resize by percentage, to fit a box (4K, 1440p, 1080p, 720p or your own), by the longest side, width or height. Never
   enlarges unless asked. Phone photos turned by EXIF are measured and saved upright.
 - EXIF, XMP, IPTC and color profiles are kept (or only the color profile, or nothing); the GPS location can be removed.
+- Animated GIFs stay animated in WebP.
 - JPEGs become JPEG XL without any loss (about 20% smaller, the original rebuildable bit for bit).
 - Quick choices: *Web* (WebP, 4K), *Share* (JPEG, 2048 px), *Lossless* (PNG), *Archive* (JPEG XL), *Icons* (ICO).
 
@@ -46,9 +47,9 @@ WMA.
 **Video** — VidCoder-style presets, then every setting under them.
 - H.264, H.265 (10-bit keeps HDR), AV1 (SVT-AV1) and VP9 on the processor, or the graphics card's encoder (NVIDIA
   NVENC, AMD AMF, Intel Quick Sync), found by testing them on your PC.
-- Constant quality or bitrate (two passes on the processor), speed, resolution, frame rate, deinterlacing when the
-  video is interlaced, denoising, sharpening, automatic black-bar removal, rotation and mirroring, black and white,
-  and a range (each file cut from one time to another).
+- Constant quality, a bitrate (two passes on the processor), or a file size ("at most 10 MB"); speed, resolution,
+  frame rate, deinterlacing when the video is interlaced, denoising, sharpening, automatic black-bar removal, rotation
+  and mirroring, black and white, and a range (each file cut from one time to another).
 - Every audio track (copied when the container takes it, else AAC or Opus), subtitles (text converted for MP4),
   chapters and metadata kept. MP4, MKV, WebM and MOV.
 - Presets: *Balanced* (H.265), *Compatible* (H.264), *Smallest* (AV1), *Fastest* (graphics card), *Fast 1080p*
@@ -62,6 +63,7 @@ WMA.
   `.cftmp` file, which the next run of the batch replaces.
 - Keeps dropped folders' layout (or the full path, or one folder, or next to the originals); existing outputs are
   replaced, skipped (re-running a big batch resumes it) or kept beside new numbered names.
+- Can keep the original wherever the result would be larger.
 - Pause, stop, retry the failed files; outputs keep the originals' dates.
 
 <p align="center">

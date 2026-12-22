@@ -92,6 +92,12 @@ pub struct Planned {
     pub renamed: bool,
 }
 
+/// The first character of `text` that Windows does not take in a file name (a colon would even write the output into
+/// a hidden stream of another file).
+pub fn bad_name_char(text: &str) -> Option<char> {
+    text.chars().find(|c| matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control())
+}
+
 fn key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
@@ -225,6 +231,12 @@ mod tests {
 
     fn outputs(plan: &[Planned]) -> Vec<String> {
         plan.iter().map(|p| p.output.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn characters_a_name_cannot_have_are_found() {
+        assert_eq!(bad_name_char("-web (small) é"), None);
+        assert_eq!((bad_name_char("a:b"), bad_name_char("..\\x"), bad_name_char("a/b")), (Some(':'), Some('\\'), Some('/')));
     }
 
     #[test]

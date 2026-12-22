@@ -51,8 +51,8 @@ pub fn sniff(data: &[u8]) -> Sniffed {
 /// HEIF or AVIF from the ftyp box: the major brand, then the compatible brands.
 fn heif_brand(data: &[u8]) -> Sniffed {
     let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    let end = size.clamp(16, data.len().min(256));
-    let brands = std::iter::once(&data[8..12]).chain(data[16.min(end)..end].chunks_exact(4));
+    let end = size.min(data.len()).min(256);
+    let brands = std::iter::once(&data[8..12]).chain(data.get(16..end).unwrap_or_default().chunks_exact(4));
     let mut heif = false;
     for brand in brands {
         match brand {
@@ -319,6 +319,15 @@ mod tests {
         assert_eq!(e.len(), 56);
         e.extend(std::iter::repeat_n(0xAB, 24));
         e
+    }
+
+    #[test]
+    fn short_and_odd_ftyp_boxes_are_only_unknown() {
+        assert_eq!(sniff(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic"), Sniffed::Heif);
+        assert_eq!(sniff(b"\0\0\0\x18ftypmif1\0\0\0\0mif1avif"), Sniffed::Avif);
+        // 12 to 15 bytes, and a size of nothing.
+        assert_eq!(sniff(b"\0\0\0\x18ftypheic"), Sniffed::Heif);
+        assert_eq!(sniff(b"\0\0\0\0ftypnope\0\0"), Sniffed::Unknown);
     }
 
     #[test]

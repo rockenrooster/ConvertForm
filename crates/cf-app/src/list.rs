@@ -233,7 +233,7 @@ pub fn filters(ui: &mut egui::Ui, tab: &mut Tab) {
     let (failed, notes) = tab
         .batch
         .as_ref()
-        .map(|b| (b.failed.load(std::sync::atomic::Ordering::Relaxed), b.messages().len()))
+        .map(|b| (b.failed.load(std::sync::atomic::Ordering::Relaxed), b.message_count()))
         .unwrap_or((0, 0));
     let chip = |ui: &mut egui::Ui, selected: bool, text: String, color: Color32| {
         let text = RichText::new(text).size(theme::SMALL).color(if selected { Color32::WHITE } else { color });

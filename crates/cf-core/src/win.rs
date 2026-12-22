@@ -584,6 +584,7 @@ pub fn listen_for_paths(instance: &str, on_paths: impl Fn(Vec<std::path::PathBuf
     };
     let name = open_pipe_name(instance);
     let spawned = std::thread::Builder::new().name("open-files".into()).spawn(move || {
+        let mut told = false;
         loop {
             let pipe = unsafe {
                 CreateNamedPipeW(
@@ -598,8 +599,12 @@ pub fn listen_for_paths(instance: &str, on_paths: impl Fn(Vec<std::path::PathBuf
                 )
             };
             if pipe == INVALID_HANDLE_VALUE {
-                crate::log::write("the pipe for files sent to this window could not be made");
-                return;
+                // Tried again: files sent later should still arrive.
+                if !std::mem::replace(&mut told, true) {
+                    crate::log::write("the pipe for files sent to this window could not be made");
+                }
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
             }
             let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
             if connected {

@@ -62,7 +62,7 @@ fn main() {
     let mut wrappers = cc::Build::new();
     trim_paths(&mut wrappers);
     wrappers
-        .files(["csrc/cf_image.c", "csrc/cf_av.c"])
+        .files(["csrc/cf_image.c", "csrc/cf_hevc.c", "csrc/cf_av.c"])
         .include("csrc")
         .include(&include)
         .define("WIN32_LEAN_AND_MEAN", None)

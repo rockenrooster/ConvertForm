@@ -177,6 +177,9 @@ impl Tab {
             Some(indices) => indices.iter().filter_map(|&i| self.files.get(i).cloned()).collect(),
             None => self.files.clone(),
         };
+        // Planned first: when the output folder is not usable, the list stays as it is.
+        let shared = engine::prepare(self.kind, &files, settings)?;
+        self.batch = Some(Arc::clone(&shared));
         if only.is_some() {
             // A retry: the retried files become the list's first rows so statuses line up.
             let retried: HashSet<String> = files.iter().map(|f| f.path.to_string_lossy().to_lowercase()).collect();
@@ -186,12 +189,9 @@ impl Tab {
             self.selected.clear();
             self.resort();
         }
-        let shared = engine::prepare(self.kind, &files, settings)?;
         let kind = self.kind;
         let snapshot = settings.clone();
-        let running = Arc::clone(&shared);
-        self.runner = Some(std::thread::spawn(move || engine::run(kind, &running, &snapshot)));
-        self.batch = Some(shared);
+        self.runner = Some(std::thread::spawn(move || engine::run(kind, &shared, &snapshot)));
         Ok(())
     }
 

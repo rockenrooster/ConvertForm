@@ -1,10 +1,10 @@
-//! FFmpeg: media facts, audio conversion in process, loudness, thumbnails, and the ffmpeg program itself (fftools,
+//! FFmpeg: media facts, audio conversion in process, loudness, and the ffmpeg program itself (fftools,
 //! run by the video worker processes).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 
-use crate::{CfImage, ErrBuf, Image, Result};
+use crate::{ErrBuf, Result};
 
 #[repr(C)]
 struct CfAudioJob {
@@ -32,7 +32,6 @@ type ProgressFn = unsafe extern "C" fn(ctx: *mut c_void, fraction: f64) -> c_int
 unsafe extern "C" {
     fn cf_free(p: *mut c_void);
     fn cf_av_probe_json(path: *const c_char, json: *mut *mut c_char, err: *mut c_char, errlen: usize) -> c_int;
-    fn cf_av_thumbnail(path: *const c_char, at: f64, max_w: u32, max_h: u32, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
     fn cf_audio_transcode(job: *const CfAudioJob, progress: Option<ProgressFn>, ctx: *mut c_void, warnings: *mut c_int, err: *mut c_char, errlen: usize) -> c_int;
     fn cf_audio_measure(
         input: *const c_char,
@@ -67,17 +66,6 @@ pub fn probe_json(path: &str) -> Result<String> {
     let text = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
     unsafe { cf_free(json.cast()) };
     Ok(text)
-}
-
-/// A picture from a video (at `at` of its length) or its cover art, as RGBA, fitted into max_w x max_h.
-pub fn thumbnail(path: &str, at: f64, max_w: u32, max_h: u32) -> Result<Image> {
-    let path = c_string(path)?;
-    let mut image = CfImage::empty();
-    let mut err = ErrBuf::new();
-    if unsafe { cf_av_thumbnail(path.as_ptr(), at, max_w, max_h, &mut image, err.ptr(), err.len()) } != 0 {
-        return Err(err.text("No picture could be read."));
-    }
-    Ok(image.into_image())
 }
 
 /// Silences FFmpeg's own log in this process (in-process work reports its errors itself). Not for the worker.

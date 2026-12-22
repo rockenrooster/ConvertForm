@@ -87,9 +87,10 @@ pub struct InputFile {
     pub kind: Kind,
 }
 
-/// A file of one of our own unfinished outputs (`name.cftmp.ext`): never an input.
-fn is_our_temp(name: &str) -> bool {
-    name.to_ascii_lowercase().contains(".cftmp.")
+/// Never an input: one of our own unfinished outputs (`name.cftmp.ext`), or the `._name` file a Mac leaves beside
+/// every file on USB drives and network shares (its attributes, under the same extension).
+fn is_ignored(name: &str) -> bool {
+    name.starts_with("._") || name.to_ascii_lowercase().contains(".cftmp.")
 }
 
 /// Expands dropped files and folders (recursively) into the files `accept` wants, folders in name order. Folders that
@@ -110,7 +111,7 @@ pub fn collect(items: &[PathBuf], accept: &(dyn Fn(Kind) -> bool + Sync), cancel
             out.extend(found);
         } else if let Some(kind) = kind_of(item).filter(|k| accept(*k)) {
             let name = item.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !is_our_temp(&name) {
+            if !is_ignored(&name) {
                 out.push(InputFile { path: item.clone(), relative: PathBuf::from(name), size: meta.len(), kind });
             }
         }
@@ -140,7 +141,7 @@ fn walk<'s>(
         } else if file_type.is_file() {
             let path = entry.path();
             let Some(kind) = kind_of(&path).filter(|k| accept(*k)) else { continue };
-            if is_our_temp(&name.to_string_lossy()) {
+            if is_ignored(&name.to_string_lossy()) {
                 continue;
             }
             // On Windows the directory listing already carries the size: no extra call per file.
@@ -158,6 +159,16 @@ fn walk<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_leftovers_and_our_own_unfinished_files_are_never_inputs() {
+        for name in ["._IMG_0001.jpg", "photo.cftmp.webp", "photo.CFTMP.jpg"] {
+            assert!(is_ignored(name), "{name}");
+        }
+        for name in ["IMG_0001.jpg", ".hidden.jpg", "a._b.jpg", "_.jpg"] {
+            assert!(!is_ignored(name), "{name}");
+        }
+    }
 
     #[test]
     fn kinds_come_from_extensions() {

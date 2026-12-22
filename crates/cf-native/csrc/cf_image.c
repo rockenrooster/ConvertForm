@@ -193,6 +193,23 @@ static const char *webp_error_text(WebPEncodingError error) {
     }
 }
 
+static int webp_config(WebPConfig *config, const CfWebpOptions *options) {
+    if (!WebPConfigPreset(config, WEBP_PRESET_DEFAULT, options->quality)) return 0;
+    config->method = options->method < 0 ? 0 : (options->method > 6 ? 6 : options->method);
+    if (options->lossless) {
+        config->lossless = 1;
+        config->exact = options->exact;
+    }
+    if (options->near_lossless >= 0 && options->near_lossless < 100) {
+        config->lossless = 1;
+        config->near_lossless = options->near_lossless;
+    }
+    config->thread_level = options->threads ? 1 : 0;
+    config->use_sharp_yuv = options->sharp_yuv;
+    config->alpha_quality = options->alpha_quality;
+    return WebPValidateConfig(config);
+}
+
 int cf_webp_encode(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t channels, const CfWebpOptions *options,
                    const CfMeta *meta, uint8_t **out, size_t *out_size, char *err, size_t errlen) {
     *out = NULL;
@@ -202,20 +219,7 @@ int cf_webp_encode(const uint8_t *pixels, uint32_t width, uint32_t height, uint3
         return -1;
     }
     WebPConfig config;
-    if (!WebPConfigPreset(&config, WEBP_PRESET_DEFAULT, options->quality)) return -1;
-    config.method = options->method < 0 ? 0 : (options->method > 6 ? 6 : options->method);
-    if (options->lossless) {
-        config.lossless = 1;
-        config.exact = options->exact;
-    }
-    if (options->near_lossless >= 0 && options->near_lossless < 100) {
-        config.lossless = 1;
-        config.near_lossless = options->near_lossless;
-    }
-    config.thread_level = options->threads ? 1 : 0;
-    config.use_sharp_yuv = options->sharp_yuv;
-    config.alpha_quality = options->alpha_quality;
-    if (!WebPValidateConfig(&config)) {
+    if (!webp_config(&config, options)) {
         set_err(err, errlen, "Invalid WebP settings.%s", NULL);
         return -1;
     }
@@ -361,6 +365,63 @@ int cf_webp_encode_yuv420(const uint8_t *y, const uint8_t *u, const uint8_t *v, 
     return 0;
 }
 
+/* An animated WebP, built from whole RGBA frames in order. */
+struct CfWebpAnim {
+    WebPAnimEncoder *encoder;
+    WebPConfig config;
+    int width, height;
+};
+
+void cf_webp_anim_free(CfWebpAnim *anim) {
+    if (!anim) return;
+    WebPAnimEncoderDelete(anim->encoder);
+    free(anim);
+}
+
+CfWebpAnim *cf_webp_anim_new(uint32_t width, uint32_t height, int loops, const CfWebpOptions *options) {
+    if (!width || !height || width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION) return NULL;
+    CfWebpAnim *anim = (CfWebpAnim *)calloc(1, sizeof(*anim));
+    WebPAnimEncoderOptions settings;
+    if (!anim || !webp_config(&anim->config, options) || !WebPAnimEncoderOptionsInit(&settings)) {
+        free(anim);
+        return NULL;
+    }
+    settings.anim_params.loop_count = loops;
+    settings.allow_mixed = !anim->config.lossless; /* flat drawings are smaller lossless, filmed frames lossy: per frame */
+    anim->width = (int)width;
+    anim->height = (int)height;
+    anim->encoder = WebPAnimEncoderNew(anim->width, anim->height, &settings);
+    if (!anim->encoder) {
+        free(anim);
+        return NULL;
+    }
+    return anim;
+}
+
+int cf_webp_anim_add(CfWebpAnim *anim, const uint8_t *rgba, int start_ms) {
+    WebPPicture picture;
+    if (!WebPPictureInit(&picture)) return -1;
+    picture.width = anim->width;
+    picture.height = anim->height;
+    picture.use_argb = 1;
+    int ok = WebPPictureImportRGBA(&picture, rgba, anim->width * 4) && WebPAnimEncoderAdd(anim->encoder, &picture, start_ms, &anim->config);
+    WebPPictureFree(&picture);
+    return ok ? 0 : -1;
+}
+
+int cf_webp_anim_finish(CfWebpAnim *anim, int end_ms, uint8_t **out, size_t *out_size, char *err, size_t errlen) {
+    WebPData file;
+    WebPDataInit(&file);
+    if (!WebPAnimEncoderAdd(anim->encoder, NULL, end_ms, NULL) || !WebPAnimEncoderAssemble(anim->encoder, &file)) {
+        set_err(err, errlen, "WebP: %s", WebPAnimEncoderGetError(anim->encoder));
+        WebPDataClear(&file);
+        return -1;
+    }
+    *out = (uint8_t *)file.bytes;
+    *out_size = file.size;
+    return 0;
+}
+
 /* ------------------------------------------------------------------------------------------------------- HEIF */
 
 static INIT_ONCE heif_once = INIT_ONCE_STATIC_INIT;
@@ -370,6 +431,7 @@ static BOOL CALLBACK heif_init_once(PINIT_ONCE once, PVOID param, PVOID *context
     (void)param;
     (void)context;
     heif_init(NULL);
+    cf_hevc_register();
     return TRUE;
 }
 
@@ -429,27 +491,55 @@ static void heif_metadata(struct heif_image_handle *handle, CfImage *out) {
     }
 }
 
-int cf_heif_decode(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen) {
-    memset(out, 0, sizeof(*out));
-    heif_ready();
-    struct heif_context *ctx = heif_context_alloc();
-    if (!ctx) return -1;
-    heif_context_set_max_decoding_threads(ctx, threads > 0 ? threads : 1);
-    struct heif_image_handle *handle = NULL;
-    struct heif_image *image = NULL;
-    struct heif_decoding_options *options = NULL;
-    int rc = -1;
+/* A HEIF file open at its main picture. */
+typedef struct {
+    struct heif_context *ctx;
+    struct heif_image_handle *handle;
+    struct heif_decoding_options *options;
+    heif_image_tiling tiling;
+} HeifFile;
 
-    struct heif_error e = heif_context_read_from_memory_without_copy(ctx, data, size, NULL);
-    if (e.code == heif_error_Ok) e = heif_context_get_primary_image_handle(ctx, &handle);
+static void heif_close(HeifFile *f) {
+    if (f->options) heif_decoding_options_free(f->options);
+    if (f->handle) heif_image_handle_release(f->handle);
+    if (f->ctx) heif_context_free(f->ctx);
+    memset(f, 0, sizeof(*f));
+}
+
+static int heif_open(HeifFile *f, const char *decoder, const uint8_t *data, size_t size, int threads, char *err, size_t errlen) {
+    memset(f, 0, sizeof(*f));
+    heif_ready();
+    f->ctx = heif_context_alloc();
+    if (!f->ctx) return -1;
+    heif_context_set_max_decoding_threads(f->ctx, threads > 0 ? threads : 1);
+    struct heif_error e = heif_context_read_from_memory_without_copy(f->ctx, data, size, NULL);
+    if (e.code == heif_error_Ok) e = heif_context_get_primary_image_handle(f->ctx, &f->handle);
     if (e.code != heif_error_Ok) {
         set_err(err, errlen, "HEIF: %s", e.message);
-        goto done;
+        heif_close(f);
+        return -1;
     }
-    int alpha = heif_image_handle_has_alpha_channel(handle);
-    options = heif_decoding_options_alloc();
-    if (options) options->convert_hdr_to_8bit = 1;
-    e = heif_decode_image(handle, &image, heif_colorspace_RGB, alpha ? heif_chroma_interleaved_RGBA : heif_chroma_interleaved_RGB, options);
+    f->options = heif_decoding_options_alloc();
+    if (!f->options) {
+        heif_close(f);
+        return -1;
+    }
+    f->options->convert_hdr_to_8bit = 1;
+    f->options->decoder_id = decoder;
+    /* A photo in tiles (a phone's) is decoded tile by tile, each on one thread; one in a single piece may split. */
+    if (heif_image_handle_get_image_tiling(f->handle, 0, &f->tiling).code != heif_error_Ok) f->tiling.num_columns = f->tiling.num_rows = 1;
+    if (f->tiling.num_columns * f->tiling.num_rows <= 1) f->options->num_codec_threads = threads;
+    return 0;
+}
+
+int cf_heif_decode_by(const char *decoder, const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    HeifFile file;
+    if (heif_open(&file, decoder, data, size, threads, err, errlen) != 0) return -1;
+    struct heif_image *image = NULL;
+    int rc = -1;
+    int alpha = heif_image_handle_has_alpha_channel(file.handle);
+    struct heif_error e = heif_decode_image(file.handle, &image, heif_colorspace_RGB, alpha ? heif_chroma_interleaved_RGBA : heif_chroma_interleaved_RGB, file.options);
     if (e.code != heif_error_Ok || !image) {
         set_err(err, errlen, "HEIF: %s", e.message);
         goto done;
@@ -474,15 +564,110 @@ int cf_heif_decode(const uint8_t *data, size_t size, int threads, CfImage *out, 
         goto done;
     }
     for (int y = 0; y < h; y++) memcpy(out->pixels + row * (size_t)y, plane + (size_t)stride * (size_t)y, row);
-    heif_metadata(handle, out);
+    heif_metadata(file.handle, out);
     rc = 0;
 done:
     if (rc != 0) cf_image_free(out);
     if (image) heif_image_release(image);
-    if (options) heif_decoding_options_free(options);
-    if (handle) heif_image_handle_release(handle);
-    heif_context_free(ctx);
+    heif_close(&file);
     return rc;
+}
+
+/* Colors as JPEG stores them: full range with BT.601's matrix (also what an unnamed matrix means). */
+static int jpeg_colors(const heif_color_profile_nclx *nclx) {
+    return nclx->full_range_flag && (nclx->matrix_coefficients == heif_matrix_coefficients_unspecified || nclx->matrix_coefficients == heif_matrix_coefficients_ITU_R_BT_470_6_System_B_G ||
+                                     nclx->matrix_coefficients == heif_matrix_coefficients_ITU_R_BT_601_6);
+}
+
+/* `image` is 8-bit 4:2:0 in JPEG's colors. */
+static int jpeg_planes(const struct heif_image *image) {
+    if (heif_image_get_colorspace(image) != heif_colorspace_YCbCr || heif_image_get_chroma_format(image) != heif_chroma_420) return 0;
+    if (heif_image_get_bits_per_pixel_range(image, heif_channel_Y) != 8 || heif_image_get_bits_per_pixel_range(image, heif_channel_Cb) != 8) return 0;
+    heif_color_profile_nclx *nclx = NULL;
+    struct heif_error e = heif_image_get_nclx_color_profile(image, &nclx);
+    if (e.code == heif_error_Color_profile_does_not_exist) return 1; /* full range, and nothing is named */
+    if (e.code != heif_error_Ok || !nclx) return 0;
+    int plain = jpeg_colors(nclx);
+    heif_nclx_color_profile_free(nclx);
+    return plain;
+}
+
+/* A picture's own Y, Cb and Cr planes, one after another in out->pixels (chroma at half the size), when they are what
+ * JPEG stores: 8-bit 4:2:0, full range, BT.601, no transparency. That is what phones write; libheif's conversion to
+ * RGB costs a third as much as the decoding, and the outputs that store the same planes need none. Returns 1 when the
+ * picture is something else, or does not decode: cf_heif_decode takes it.
+ *
+ * libheif turns every picture whose color names are not sRGB's (an iPhone's say Display P3) into its own idea of plain
+ * YCbCr, through RGB and back. Asked for unnamed colors it leaves the picture as it is coded, but for the range: that
+ * one the file's own names tell, or the decoder. */
+int cf_heif_decode_planes(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    HeifFile file;
+    if (heif_open(&file, NULL, data, size, threads, err, errlen) != 0) return -1;
+    struct heif_image *image = NULL;
+    int rc = 1;
+    enum heif_colorspace colorspace = heif_colorspace_undefined;
+    enum heif_chroma chroma = heif_chroma_undefined;
+    heif_color_profile_nclx *named = NULL, *as_coded = heif_nclx_color_profile_alloc();
+    if (!as_coded) goto done;
+    as_coded->color_primaries = heif_color_primaries_unspecified;
+    as_coded->transfer_characteristics = heif_transfer_characteristic_unspecified;
+    as_coded->matrix_coefficients = heif_matrix_coefficients_unspecified;
+    as_coded->full_range_flag = 1;
+    file.options->output_image_nclx_profile = as_coded;
+    if (heif_image_handle_get_nclx_color_profile(file.handle, &named).code != heif_error_Ok) named = NULL;
+    if (named && !jpeg_colors(named)) goto done;
+    if (heif_image_handle_has_alpha_channel(file.handle) || heif_image_handle_get_luma_bits_per_pixel(file.handle) != 8) goto done;
+    if (heif_image_handle_get_preferred_decoding_colorspace(file.handle, &colorspace, &chroma).code != heif_error_Ok) goto done;
+    if (colorspace != heif_colorspace_YCbCr || chroma != heif_chroma_420) goto done;
+    /* The colors are known only from a decoded piece (when no colr box names them): look at one tile first, so that a
+     * picture for the other path is not decoded twice. */
+    int tiled = file.tiling.num_columns * file.tiling.num_rows > 1;
+    if (tiled) {
+        if (heif_image_handle_decode_image_tile(file.handle, &image, heif_colorspace_undefined, heif_chroma_undefined, file.options, 0, 0).code != heif_error_Ok || !image) goto done;
+        int plain = jpeg_planes(image);
+        heif_image_release(image);
+        image = NULL;
+        if (!plain || !(named || cf_hevc_full_range())) goto done;
+    }
+    if (heif_decode_image(file.handle, &image, heif_colorspace_undefined, heif_chroma_undefined, file.options).code != heif_error_Ok || !image || !jpeg_planes(image)) goto done;
+    if (!tiled && !(named || cf_hevc_full_range())) goto done;
+
+    int w = heif_image_get_width(image, heif_channel_Y), h = heif_image_get_height(image, heif_channel_Y);
+    int cw = (w + 1) / 2, ch = (h + 1) / 2;
+    if (w <= 0 || h <= 0 || heif_image_get_width(image, heif_channel_Cb) != cw || heif_image_get_height(image, heif_channel_Cb) != ch) goto done;
+    size_t luma = (size_t)w * h, half = (size_t)cw * ch;
+    out->pixels_size = luma + 2 * half;
+    out->pixels = cf_rust_alloc(out->pixels_size);
+    if (!out->pixels) goto done;
+    static const enum heif_channel channels[3] = {heif_channel_Y, heif_channel_Cb, heif_channel_Cr};
+    uint8_t *to = out->pixels;
+    for (int i = 0; i < 3; i++) {
+        size_t stride = 0;
+        const uint8_t *from = heif_image_get_plane_readonly2(image, channels[i], &stride);
+        if (!from) goto done;
+        int columns = i ? cw : w, rows = i ? ch : h;
+        for (int y = 0; y < rows; y++, to += columns) memcpy(to, from + stride * (size_t)y, (size_t)columns);
+    }
+    out->width = (uint32_t)w;
+    out->height = (uint32_t)h;
+    out->channels = 1;
+    out->orientation = 1; /* irot/imir were applied */
+    heif_metadata(file.handle, out);
+    rc = 0;
+done:
+    if (rc != 0) cf_image_free(out);
+    if (image) heif_image_release(image);
+    if (named) heif_nclx_color_profile_free(named);
+    if (as_coded) heif_nclx_color_profile_free(as_coded);
+    heif_close(&file);
+    return rc;
+}
+
+/* FFmpeg's HEVC decoder first (cf_hevc.c), then libde265 for a stream it refuses. */
+int cf_heif_decode(const uint8_t *data, size_t size, int threads, CfImage *out, char *err, size_t errlen) {
+    if (cf_heif_decode_by(NULL, data, size, threads, out, err, errlen) == 0) return 0;
+    return cf_heif_decode_by("libde265", data, size, threads, out, err, errlen);
 }
 
 /* ------------------------------------------------------------------------------------------------------- AVIF */

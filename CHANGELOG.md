@@ -4,6 +4,33 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- HEIC photos convert about twice as fast (batches of 48: 2.3 times to JPEG, 1.6 times to WebP).
+- Videos with text subtitles convert to MP4 and MOV. ConvertForm's FFmpeg lacked the subtitle encoder they need, and
+  every such file failed.
+- More videos that failed and now convert: films with 5.1 sound (AC-3, DTS) to Opus, and so to WebM; VP9 picked in the
+  Codec list; FLAC or Opus sound into MOV (it becomes AAC); and H.265 on an AMD card for videos under 384 pixels across
+  (the CPU encodes small ones now).
+- New: a file size instead of a quality for video ("at most 10 MB"). Sound and picture share it, and the picture is made
+  smaller when the size needs it.
+- New: animated GIFs stay animated when they become WebP.
+- New: "Keep the original if the result is larger", for every kind of file. A video that grows past its original is
+  stopped early.
+- New: the taskbar button flashes when a batch ends while you are in another window.
+- HEICs written by Windows itself have the right colors (reds and greens were off).
+- Large pictures open that were refused: TIFFs over 256 MB of pixels (16-bit photos from 45 megapixels, big scans), BMPs
+  over 512 MB, GIFs over 12 megapixels.
+- Scanned TIFFs open: faxes and other 1-bit scans, palettes, JPEG in TIFF, a plane for each color.
+- GIFs of drawings and screenshots with up to 256 colors keep them exactly. TIFF files keep XMP. MKV to MKV keeps the
+  fonts of styled subtitles.
+- The WebP effort slider says what it trades: 2 is nearly 3 times as fast as 4, for files 4% larger.
+- Picking WebM or MOV also picks a codec it can hold, and choosing a video preset keeps your range, rotation and ffmpeg
+  options.
+- "No audio" on a file that has only sound says so instead of keeping the sound, and "Name ends" says when it has a
+  character that a file name cannot contain.
+- The "._" files a Mac leaves on USB drives are not picked up. Nothing is left in the output folder by a two-pass encode
+  that fails, or by a crash in a converter. A retry that cannot start leaves the list as it was.
+- The tabs show when the pointer is over them, and the totals show growth as +20% (it was +-20%).
+
 ## 0.1.0.8
 
 - A damaged or giant picture (over 1,000 megapixels, or an output that large) is refused with a message instead of

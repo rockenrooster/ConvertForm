@@ -56,6 +56,30 @@ Resizer3's libvips reads HEIF but has no HEVC decoder ("heif: Unsupported featur
 every HEIC photo; ConvertForm decodes them with libheif and libde265. The HEICs (12-MP photo-like pictures written by
 Windows' own HEIF encoder) are copied into corpus\heic by hand.
 
+Since 0.1.0.9 FFmpeg's HEVC decoder reads them (libde265 only what it refuses), and phones' photos are resized and
+written from their own YCbCr planes. Against 0.1.0.8, on 48 photos of 8 to 9 MP coded as phones code them (three of
+Windows' wallpapers, 0.7 to 1.5 MB each, 16 times), best of 3. With an iPhone's color names in them (Display P3), 18 of
+these to JPEG q85 took 0.1.0.8 9.9 s of CPU time, and take 5.1 s now (8.4 s if libheif may turn such planes into RGB and
+back, as it does unless told not to).
+
+| Batch | 0.1.0.8 | 0.1.0.9 | Faster (CPU time) | Quality against the photo (luma / color) |
+|---|---:|---:|---:|---|
+| HEIC to JPEG q85 | 4.89 s | 2.17 s | **2.26x** (1.82x) | 47.4 / 44.4 dB, now 47.5 / 44.5 dB |
+| HEIC to JPEG q92 (4:4:4) | 3.57 s | 3.22 s | **1.11x** (1.30x) | 48.9 / 45.6 dB, now 48.9 / 46.6 dB |
+| HEIC to WebP q85, effort 2 | 8.97 s | 5.71 s | **1.57x** (1.46x) | 46.2 / 44.5 dB, now 45.9 / 44.4 dB (files 0.4 to 3.5% smaller) |
+| HEIC to PNG, 50%, level 1 | 3.48 s | 2.29 s | **1.52x** (1.90x) | - |
+
+WebP's effort, on 5 of the same photos at q85, one thread each:
+
+| Effort | Time per photo | Size against effort 4 | Luma PSNR |
+|---:|---:|---:|---:|
+| 1 | 0.37 s | +18.6% | 46.67 dB |
+| 2 | 0.50 s | +3.8% | 46.45 dB |
+| 3 | 1.48 s | -0.2% | 46.80 dB |
+| 4 (default) | 1.42 s | | 46.82 dB |
+| 5 | 1.57 s | -1.0% | 46.73 dB |
+| 6 | 1.82 s | -3.1% | 46.71 dB |
+
 ConvertForm 0.1.0.4, every other input Resizer3 reads, on 40 photo-like 12-MP pictures in each format (`corpus.py formats`: smooth
 color fields with a pixel or two of grain, about a photo's entropy), to JPEG q90, median of 3:
 

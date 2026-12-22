@@ -23,6 +23,7 @@
 /.vs/
 /.vscode/
 /.claude/settings.local.json
+/.codegraph/
 
 # Benchmark harness builds
 /tools/bench/*/bin/

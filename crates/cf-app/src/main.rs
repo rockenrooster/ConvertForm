@@ -121,28 +121,34 @@ fn self_check() -> i32 {
     };
     check(cf_core::update::crypto::self_test(), "update signatures (CNG RSA/SHA-256)");
     check(cf_core::update::Version::parse(VERSION).is_some(), "version");
-    for encoder in ["libx264", "libx265", "libsvtav1", "libvpx-vp9", "aac", "libopus", "libmp3lame", "libvorbis", "flac", "alac", "pcm_s24le", "wmav2", "ac3"] {
+    for encoder in ["libx264", "libx265", "libsvtav1", "libvpx-vp9", "aac", "libopus", "libmp3lame", "libvorbis", "flac", "alac", "pcm_s24le", "wmav2", "ac3", "mov_text", "webvtt", "srt", "ass"] {
         check(cf_native::av::has_encoder(encoder), &format!("encoder {encoder}"));
     }
     for muxer in ["mp4", "matroska", "webm", "mov", "mp3", "ipod", "ogg", "opus", "flac", "wav", "aiff", "asf"] {
         check(cf_native::av::has_muxer(muxer), &format!("muxer {muxer}"));
     }
-    // Every image encoder, and back through the decoders.
-    let pixels: Vec<u8> = (0..64 * 48).flat_map(|i| [(i % 256) as u8, (i * 3 % 256) as u8, 128, 255]).collect();
-    let raster = cf_core::image::Raster::new(64, 48, 4, pixels).unwrap_or_else(|_| unreachable!());
-    let png = png_bytes(&raster);
+    // Every image encoder, and back through the decoders. The pixels are compared: a codec library that was damaged on its
+    // way into the build still made files of the right size, with the wrong colors.
+    let picture = check_picture();
+    let png = png_bytes(&picture);
+    let as_png = |bytes: &[u8], extension: &str| {
+        let options = cf_core::image::ImageOptions { format: cf_core::image::OutputFormat::Png, ..Default::default() };
+        cf_core::image::convert(bytes, extension, &options, 2).ok().and_then(|c| difference(&c.bytes, &picture))
+    };
     for format in cf_core::image::OutputFormat::ALL {
+        use cf_core::image::OutputFormat as F;
         let options = cf_core::image::ImageOptions { format, ..Default::default() };
-        let result = cf_core::image::convert(&png, "png", &options, 2).and_then(|converted| {
-            let back = cf_core::image::ImageOptions { format: cf_core::image::OutputFormat::Png, ..Default::default() };
-            cf_core::image::convert(&converted.bytes, format.extension(), &back, 2)
+        let ok = cf_core::image::convert(&png, "png", &options, 2).is_ok_and(|converted| match format {
+            // Squares of several sizes: read back, not compared.
+            F::Ico => cf_core::image::convert(&converted.bytes, "ico", &Default::default(), 2).is_ok(),
+            F::Jpeg | F::Webp | F::Jxl => as_png(&converted.bytes, format.extension()).is_some_and(|d| d < 3.0),
+            _ => as_png(&converted.bytes, format.extension()) == Some(0.0),
         });
-        let ok = match result {
-            Ok(c) => format == cf_core::image::OutputFormat::Ico || (c.width, c.height) == (64, 48),
-            Err(_) => false,
-        };
         check(ok, &format!("image round trip through {}", format.label()));
     }
+    let small = cf_core::image::ImageOptions { format: cf_core::image::OutputFormat::Bmp, resize: cf_core::image::Resize::LongEdge, edge: 640, ..Default::default() };
+    let heic = cf_core::image::convert(cf_core::image::CHECK_HEIC, "heic", &small, 2);
+    check(heic.is_ok_and(|c| as_png(&c.bytes, "bmp").is_some_and(|d| d < 2.0)), "HEIC photos");
     // The ffmpeg worker answers.
     let worker = cf_core::video::worker_command(&["-hide_banner".into(), "-version".into()], win::Priority::Normal).output();
     check(worker.as_ref().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ffmpeg version")), "ffmpeg worker");
@@ -153,6 +159,38 @@ fn self_check() -> i32 {
         println!("{} check(s) failed", failures.len());
         1
     }
+}
+
+/// Red, green, blue and a gray ramp of 64 steps, 320x240 each: what cf_core::image::CHECK_HEIC was made from.
+fn check_picture() -> cf_core::image::Raster {
+    let pixels = (0..640u32 * 480)
+        .flat_map(|i| {
+            let (x, y) = (i % 640, i / 640);
+            let [r, g, b] = match (x / 320, y / 240) {
+                (0, 0) => [200, 40, 40],
+                (1, 0) => [40, 170, 60],
+                (0, _) => [50, 70, 210],
+                _ => [((x - 320) / 5 * 4) as u8; 3],
+            };
+            [r, g, b, 255]
+        })
+        .collect();
+    cf_core::image::Raster::new(640, 480, 4, pixels).unwrap_or_else(|_| unreachable!())
+}
+
+/// How far a PNG's colors are from the picture's on average, in steps of 255; None when it cannot be compared.
+fn difference(png: &[u8], picture: &cf_core::image::Raster) -> Option<f64> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    let channels = frame.color_type.samples();
+    if (frame.width, frame.height) != (picture.width, picture.height) || channels < 3 {
+        return None;
+    }
+    let off: u64 = pixels.chunks_exact(channels).zip(picture.data.chunks_exact(4)).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]) as u64)).sum();
+    Some(off as f64 / (picture.width * picture.height * 3) as f64)
 }
 
 /// A PNG of the raster (the self-check's starting picture).

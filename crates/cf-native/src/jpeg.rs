@@ -76,6 +76,25 @@ unsafe extern "C" {
     fn tj3DecompressToYUVPlanes8(handle: TjHandle, jpeg: *const c_uchar, size: usize, planes: *mut *mut c_uchar, strides: *mut c_int) -> c_int;
     fn tj3DecompressToYUV8(handle: TjHandle, jpeg: *const c_uchar, size: usize, dst: *mut c_uchar, align: c_int) -> c_int;
     fn tj3CompressFromYUV8(handle: TjHandle, src: *const c_uchar, width: c_int, align: c_int, height: c_int, jpeg: *mut *mut c_uchar, size: *mut usize) -> c_int;
+    fn tj3CompressFromYUVPlanes8(
+        handle: TjHandle,
+        planes: *const *const c_uchar,
+        width: c_int,
+        strides: *const c_int,
+        height: c_int,
+        jpeg: *mut *mut c_uchar,
+        size: *mut usize,
+    ) -> c_int;
+    fn tj3DecodeYUVPlanes8(
+        handle: TjHandle,
+        planes: *const *const c_uchar,
+        strides: *const c_int,
+        dst: *mut c_uchar,
+        width: c_int,
+        pitch: c_int,
+        height: c_int,
+        format: c_int,
+    ) -> c_int;
 }
 
 /// Runs a TurboJPEG compression into a buffer from the thread's pool (TJPARAM_NOREALLOC): the JPEG lands where it
@@ -408,6 +427,41 @@ pub fn decode_planes(data: &[u8], scale: (u32, u32)) -> Result<Option<Planes>> {
     })
 }
 
+/// Full-size Y, Cb and Cr planes (full-range BT.601, as JPEG has them) to RGB, with libjpeg-turbo's SIMD conversion.
+pub fn planes_to_rgb(planes: [&[u8]; 3], width: u32, height: u32) -> Result<Vec<u8>> {
+    let size = width as usize * height as usize;
+    if size == 0 || planes.iter().any(|p| p.len() < size) {
+        return Err("The planes are smaller than the picture.".into());
+    }
+    with_handle(false, |handle| {
+        unsafe { tj3Set(handle, TJPARAM_SUBSAMP, TJSAMP_444) };
+        let mut rgb = crate::pool::take(size * 3);
+        let strides = [width as c_int; 3];
+        let rc = unsafe {
+            tj3DecodeYUVPlanes8(handle, planes.map(<[u8]>::as_ptr).as_ptr(), strides.as_ptr(), rgb.as_mut_ptr(), width as c_int, width as c_int * 3, height as c_int, TJPF_RGB)
+        };
+        if rc != 0 {
+            crate::pool::give(rgb);
+            return Err(error_text(handle));
+        }
+        Ok(rgb)
+    })
+}
+
+/// Encodes 4:2:0 planes as they are: no color conversion, and the chroma is not sampled again. `options.subsampling`
+/// is not looked at.
+pub fn encode_planes_420(planes: [&[u8]; 3], width: u32, height: u32, options: &EncodeOptions, icc: Option<&[u8]>) -> Result<Vec<u8>> {
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let (luma, half) = (width as usize * height as usize, cw as usize * ch as usize);
+    if luma == 0 || planes[0].len() < luma || planes[1].len() < half || planes[2].len() < half {
+        return Err("The planes are smaller than the picture.".into());
+    }
+    encode_with(options, TJSAMP_420, width, height, icc, |handle, out, size| unsafe {
+        let strides = [width as c_int, cw as c_int, cw as c_int];
+        tj3CompressFromYUVPlanes8(handle, planes.map(<[u8]>::as_ptr).as_ptr(), width as c_int, strides.as_ptr(), height as c_int, out, size)
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EncodeOptions {
     pub quality: u8,
@@ -419,24 +473,38 @@ pub struct EncodeOptions {
 
 /// Encodes RGB (3) or gray (1) pixels. `icc` is embedded as APP2 markers.
 pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &EncodeOptions, icc: Option<&[u8]>) -> Result<Vec<u8>> {
-    let format = match channels {
-        1 => TJPF_GRAY,
-        3 => TJPF_RGB,
+    let (format, subsamp) = match channels {
+        1 => (TJPF_GRAY, TJSAMP_GRAY),
+        3 => (TJPF_RGB, options.subsampling),
         _ => return Err("JPEG needs RGB or gray pixels.".into()),
     };
+    if pixels.len() < width as usize * height as usize * channels as usize {
+        return Err("The pixels are fewer than the picture's size.".into());
+    }
+    encode_with(options, subsamp, width, height, icc, |handle, out, size| unsafe {
+        tj3Compress8(handle, pixels.as_ptr(), width as c_int, (width * channels) as c_int, height as c_int, format, out, size)
+    })
+}
+
+/// Sets the encoder up from `options` and runs `compress` on it.
+fn encode_with(
+    options: &EncodeOptions,
+    subsamp: i32,
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+    compress: impl FnOnce(TjHandle, *mut *mut c_uchar, *mut usize) -> c_int,
+) -> Result<Vec<u8>> {
     with_handle(true, |handle| {
         let set = |param, value| unsafe { tj3Set(handle, param, value) };
         set(TJPARAM_QUALITY, options.quality.clamp(1, 100) as c_int);
-        set(TJPARAM_SUBSAMP, if channels == 1 { TJSAMP_GRAY } else { options.subsampling });
+        set(TJPARAM_SUBSAMP, subsamp);
         set(TJPARAM_PROGRESSIVE, options.progressive as c_int);
         set(TJPARAM_OPTIMIZE, (options.optimize || options.progressive) as c_int);
         let mut icc_copy = icc.map(<[u8]>::to_vec);
         let (icc_ptr, icc_len) = icc_copy.as_mut().map_or((null_mut(), 0), |v| (v.as_mut_ptr(), v.len()));
         unsafe { tj3SetICCProfile(handle, icc_ptr, icc_len) };
-        let subsamp = if channels == 1 { TJSAMP_GRAY } else { options.subsampling };
-        let result = compress_into_pool(handle, width as c_int, height as c_int, subsamp, icc_len, |out, size| unsafe {
-            tj3Compress8(handle, pixels.as_ptr(), width as c_int, (width * channels) as c_int, height as c_int, format, out, size)
-        });
+        let result = compress_into_pool(handle, width as c_int, height as c_int, subsamp, icc_len, |out, size| compress(handle, out, size));
         // The profile stays set on the handle: clear it for the next file.
         unsafe { tj3SetICCProfile(handle, null_mut(), 0) };
         result

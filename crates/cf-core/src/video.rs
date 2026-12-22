@@ -49,9 +49,10 @@ impl Container {
         }
     }
 
-    fn allows_video(self, codec: VideoCodec) -> bool {
+    pub fn allows_video(self, codec: VideoCodec) -> bool {
         match self {
             Container::Webm => matches!(codec, VideoCodec::Av1 | VideoCodec::Vp9),
+            Container::Mov => !matches!(codec, VideoCodec::Av1 | VideoCodec::Vp9),
             _ => true,
         }
     }
@@ -60,6 +61,7 @@ impl Container {
     fn allows_video_stream(self, codec: &str) -> bool {
         match self {
             Container::Webm => matches!(codec, "vp8" | "vp9" | "av1"),
+            Container::Mov => !matches!(codec, "vp8" | "vp9" | "av1"),
             _ => true,
         }
     }
@@ -69,7 +71,8 @@ impl Container {
         match self {
             Container::Mkv => true,
             Container::Webm => matches!(codec, "opus" | "vorbis"),
-            Container::Mp4 | Container::Mov => matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "opus" | "flac" | "alac" | "mp2"),
+            Container::Mp4 => matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "opus" | "flac" | "alac" | "mp2"),
+            Container::Mov => matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "alac" | "mp2"),
         }
     }
 }
@@ -87,6 +90,11 @@ pub enum VideoCodec {
 
 impl VideoCodec {
     pub const ALL: [VideoCodec; 5] = [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::Copy];
+
+    /// H.264 in 10-bit hardly plays anywhere, and libvpx here writes 8-bit VP9 only.
+    pub fn can_be_ten_bit(self) -> bool {
+        matches!(self, VideoCodec::H265 | VideoCodec::Av1)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -110,6 +118,13 @@ impl VideoCodec {
             (VideoCodec::Av1, _) => (1.0, 51.0, 30.0),
             (VideoCodec::Copy, _) => (0.0, 0.0, 0.0),
         }
+    }
+
+    /// What `quality` on `accel`'s scale is on the CPU encoder's, as far from the usual value.
+    fn quality_on_cpu(self, accel: Accel, quality: f32) -> f32 {
+        let ((least, most, usual), (cpu_least, cpu_most, cpu_usual)) = (self.quality_range(accel), self.quality_range(Accel::Cpu));
+        let off = quality.clamp(least, most) - usual;
+        cpu_usual + if off < 0.0 { off * (cpu_usual - cpu_least) / (usual - least) } else { off * (cpu_most - cpu_usual) / (most - usual) }
     }
 }
 
@@ -164,8 +179,10 @@ pub enum RateControl {
     /// Constant quality: each scene gets the bits it needs (recommended).
     #[default]
     Quality,
-    /// An average bitrate (for a size budget or a device limit).
+    /// An average bitrate (for a device limit).
     Bitrate,
+    /// Whatever fits [VideoOptions::target_mb]: a limit for messages, mail or an upload.
+    Size,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -381,6 +398,8 @@ pub struct VideoOptions {
     /// In the encoder's own scale (CRF / CQ).
     pub quality: f32,
     pub bitrate_kbps: u32,
+    /// The most each file may take, in megabytes ([RateControl::Size]).
+    pub target_mb: f32,
     /// Two passes for an exact average bitrate (processor encoders).
     pub two_pass: bool,
     /// 10-bit output: no banding, keeps HDR (not for H.264).
@@ -489,6 +508,7 @@ impl Preset {
             rate_control: RateControl::Quality,
             quality: 24.0,
             bitrate_kbps: 5000,
+            target_mb: 10.0,
             two_pass: false,
             ten_bit: true,
             max_width: 0,
@@ -699,6 +719,78 @@ pub struct Plan {
     pub second_pass: Option<Vec<String>>,
     pub duration: f64,
     pub notes: Vec<String>,
+    /// The output is the whole input with its picture as it was, only coded anew: the original would do as well.
+    pub same_content: bool,
+    /// The bytes a file size was planned to come to.
+    pub aim: Option<u64>,
+}
+
+/// How a file size is shared out, in kbps.
+struct Budget {
+    picture: f64,
+    /// For each stereo pair of sound.
+    sound: u32,
+    /// Surround is mixed to stereo: its share would be too thin.
+    stereo: bool,
+    /// The bytes all of it comes to.
+    bytes: u64,
+}
+
+/// Shares `options.target_mb` out over `seconds`: the sound gets its usual bitrate but at most a fifth, the picture the
+/// rest. Megabytes of 1,000,000 bytes (so a limit counted in the larger binary ones holds too), less 3% for the
+/// container and for what an encoder misses its aim by. Never more than the source has: a file that fits already is not
+/// blown up to the limit.
+fn size_budget(options: &VideoOptions, audio: &[&Stream], seconds: f64, source_bit_rate: i64) -> Result<Budget> {
+    if seconds <= 0.0 {
+        return Err(Error::msg("The file does not say how long it is, so it cannot be fitted to a size: choose a quality instead."));
+    }
+    let mut total = options.target_mb.max(0.1) as f64 * 8000.0 * 0.97 / seconds;
+    if source_bit_rate > 0 {
+        total = total.min((source_bit_rate as f64 / 1000.0).max(200.0));
+    }
+    let pairs = |stereo: bool| -> f64 {
+        audio
+            .iter()
+            .map(|s| match options.mixdown {
+                Mixdown::Mono => 0.5,
+                Mixdown::Keep if !stereo => (s.channels.clamp(1, 8) as f64 / 2.0).max(0.5),
+                _ => (s.channels.clamp(1, 2) as f64 / 2.0).max(0.5),
+            })
+            .sum()
+    };
+    let share = |pairs: f64| if pairs > 0.0 { (total * 0.2 / pairs).min(options.audio_bitrate as f64) } else { 0.0 };
+    let stereo = share(pairs(false)) < 96.0;
+    let sound = share(pairs(stereo)).max(32.0).floor();
+    let picture = total - sound * pairs(stereo);
+    if picture < 50.0 {
+        let least = (50.0 + sound * pairs(stereo)) * seconds / 8000.0 / 0.97;
+        return Err(Error::msg(format!("{} MB is too small for {} of video: it needs about {:.0} MB.", options.target_mb, util::clock(seconds), least.ceil())));
+    }
+    Ok(Budget { picture, sound: sound as u32, stereo, bytes: (total * seconds * 125.0) as u64 })
+}
+
+/// The picture size `kbps` can carry before it breaks up into blocks: `w` x `h`, or the next smaller usual size. What a
+/// picture needs grows slower than its pixels (about to the power of 3/4) and than its frame rate (the square root).
+fn picture_for(kbps: f64, codec: VideoCodec, accel: Accel, (w, h): (u32, u32), fps: f64) -> (u32, u32) {
+    let thrift = match codec {
+        VideoCodec::H264 => 1.0,
+        VideoCodec::H265 => 0.6,
+        VideoCodec::Vp9 => 0.65,
+        _ => 0.5,
+    };
+    let thrift = if accel == Accel::Cpu { thrift } else { thrift * 1.25 };
+    let rate = if fps > 0.0 { fps.clamp(10.0, 120.0) } else { 30.0 };
+    let needs = |(w, h): (u32, u32)| 0.03 * (w as f64 * h as f64).powf(0.75) * (rate / 30.0).sqrt() * thrift;
+    let mut fit = (w, h);
+    for side in [2160, 1440, 1080, 720, 540, 480, 360, 240] {
+        if needs(fit) <= kbps {
+            break;
+        }
+        if side < fit.0.min(fit.1) {
+            fit = if w >= h { even_fit(w, h, 0, side) } else { even_fit(w, h, side, 0) };
+        }
+    }
+    fit
 }
 
 /// The peak bitrate and buffer, in kbps, of an H.264 level (HandBrake's figures, from the standard's Main profile).
@@ -739,6 +831,11 @@ fn even_fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 
 /// The ffmpeg arguments that convert `input` into `output` (a temporary path whose extension is the container's).
 pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOptions, crop: Option<(u32, u32, u32, u32)>, threads: u32) -> Result<Plan> {
+    plan_aimed(input, output, info, options, crop, threads, 1.0)
+}
+
+/// [plan] with the picture's share of a file size times `aim`: an encoder that missed it is asked again.
+fn plan_aimed(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOptions, crop: Option<(u32, u32, u32, u32)>, threads: u32, aim: f64) -> Result<Plan> {
     let mut a: Vec<String> = Vec::new();
     let mut notes = Vec::new();
     let push = |a: &mut Vec<String>, items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
@@ -810,7 +907,24 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     for s in &subtitles {
         maps.extend(["-map".into(), format!("0:{}", s.index)]);
     }
+    if maps.is_empty() {
+        // ffmpeg would pick streams itself.
+        return Err(Error::msg("Nothing to convert: the file has no picture, and its sound is turned off."));
+    }
+    // The fonts an MKV carries for its styled subtitles.
+    let fonts = options.container == Container::Mkv && !subtitles.is_empty() && info.streams.iter().any(|s| s.kind == "attachment");
+    if fonts {
+        maps.extend(["-map".into(), "0:t".into()]);
+    }
     a.extend(maps);
+    if fonts {
+        push(&mut a, &["-c:t", "copy"]);
+    }
+
+    let seconds = (stop - start).max(0.0);
+    let budget = if options.rate_control == RateControl::Size && reencode && video.is_some() { Some(size_budget(options, &audio, seconds, info.bit_rate)?) } else { None };
+    let keeps_all = options.metadata && options.chapters && options.subtitles == Subtitles::Copy && options.audio_tracks == AudioTracks::All;
+    let mut same_content = reencode && keeps_all && options.start <= 0.0 && options.end <= 0.0;
 
     // Video
     if let Some(v) = video {
@@ -850,7 +964,22 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
                 (frame_w, frame_h, sar) = (frame_h, frame_w, 1.0 / sar);
             }
             let display_w = (frame_w as f64 * sar).round() as u32;
-            let (out_w, out_h) = even_fit(display_w, frame_h, options.max_width, options.max_height);
+            let (mut out_w, mut out_h) = even_fit(display_w, frame_h, options.max_width, options.max_height);
+            if let Some(budget) = &budget {
+                let fps = if let FrameRate::Limit(limit) = options.frame_rate { v.fps.min(limit as f64) } else { v.fps };
+                let fit = picture_for(budget.picture, codec, options.accel, (out_w, out_h), fps);
+                if fit != (out_w, out_h) {
+                    notes.push(format!("Made {}x{} to fit the file size.", fit.0, fit.1));
+                    (out_w, out_h) = fit;
+                }
+            }
+            // The smallest pictures graphics cards take: AMD's H.265 encoder starts at 384 pixels across.
+            if options.accel != Accel::Cpu && codec != VideoCodec::Vp9 && (out_w < 384 || out_h < 128) {
+                let options = VideoOptions { accel: Accel::Cpu, quality: codec.quality_on_cpu(options.accel, options.quality), ..options.clone() };
+                let mut plan = plan_aimed(input, output, info, &options, crop, threads, aim)?;
+                plan.notes.push("Encoded on the CPU: the picture is too small for the graphics card.".into());
+                return Ok(plan);
+            }
             if out_w != frame_w || out_h != frame_h || (sar - 1.0).abs() > 0.01 {
                 filters.push(format!("scale={out_w}:{out_h}:flags=lanczos"));
                 filters.push("setsar=1".into());
@@ -866,15 +995,15 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             if options.grayscale {
                 filters.push("hue=s=0".into());
             }
-            let ten_bit = options.ten_bit && codec != VideoCodec::H264;
+            let ten_bit = options.ten_bit && codec.can_be_ten_bit();
             let pix = match (options.accel, ten_bit) {
                 (Accel::Cpu, true) => "yuv420p10le",
                 (Accel::Cpu, false) => "yuv420p",
-                (_, true) if codec == VideoCodec::Vp9 => "yuv420p10le",
-                (_, false) if codec == VideoCodec::Vp9 => "yuv420p",
+                _ if codec == VideoCodec::Vp9 => "yuv420p",
                 (_, true) => "p010le",
                 (_, false) => "nv12",
             };
+            same_content &= filters.is_empty();
             filters.push(format!("format={pix}"));
             if v.is_hdr() && !ten_bit {
                 notes.push("HDR video made 8-bit: colors will look washed out. Use 10-bit H.265 or AV1 to keep HDR.".into());
@@ -883,8 +1012,8 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             a.extend(["-c:v:0".into(), encoder.into()]);
             let speed = speed_name(codec, options.accel, options.speed);
             let q = options.quality;
-            let bitrate = format!("{}k", options.bitrate_kbps.max(100));
-            let by_bitrate = options.rate_control == RateControl::Bitrate;
+            let bitrate = format!("{}k", budget.as_ref().map_or(options.bitrate_kbps.max(100), |b| (b.picture * aim).max(20.0) as u32));
+            let by_bitrate = options.rate_control != RateControl::Quality;
             let extra_params = options.encoder_params.trim().trim_matches(':');
             match (options.accel, codec) {
                 (Accel::Cpu, VideoCodec::H264) => {
@@ -939,9 +1068,6 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
                     } else {
                         push(&mut a, &["-crf", &format!("{:.0}", q.clamp(0.0, 63.0)), "-b:v", "0"]);
                     }
-                    if ten_bit {
-                        push(&mut a, &["-profile:v", "2"]);
-                    }
                 }
                 (Accel::Nvidia, _) => {
                     push(&mut a, &["-preset:v", &speed, "-tune:v", "hq", "-rc:v", "vbr", "-spatial-aq", "1"]);
@@ -991,20 +1117,30 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
         }
     }
 
-    // Audio. WebM holds only Opus and Vorbis.
-    let webm = options.container == Container::Webm;
-    let fallback = if webm { AudioCodecChoice::Opus } else { AudioCodecChoice::Aac };
+    // Audio. WebM holds only Opus and Vorbis, MOV neither Opus nor FLAC.
+    let (fallback, refused): (_, &[AudioCodecChoice]) = match options.container {
+        Container::Webm => (AudioCodecChoice::Opus, &[AudioCodecChoice::Aac, AudioCodecChoice::Ac3, AudioCodecChoice::Mp3, AudioCodecChoice::Flac]),
+        Container::Mov => (AudioCodecChoice::Aac, &[AudioCodecChoice::Opus, AudioCodecChoice::Flac]),
+        Container::Mp4 | Container::Mkv => (AudioCodecChoice::Aac, &[]),
+    };
     let mut wanted = options.audio_codec;
-    if webm && !audio.is_empty() && matches!(wanted, AudioCodecChoice::Aac | AudioCodecChoice::Ac3 | AudioCodecChoice::Mp3 | AudioCodecChoice::Flac) {
-        notes.push(format!("{} cannot go into WebM: the audio was encoded as Opus.", wanted.label()));
-        wanted = AudioCodecChoice::Opus;
+    if !audio.is_empty() && refused.contains(&wanted) {
+        notes.push(format!("{} cannot go into {}: the audio was encoded as {}.", wanted.label(), options.container.label(), fallback.label()));
+        wanted = fallback;
     }
     for (i, s) in audio.iter().enumerate() {
         let n = i.to_string();
-        let copy_ok = options.container.allows_audio(&s.codec) && options.mixdown == Mixdown::Keep;
+        let mut copy_ok = options.container.allows_audio(&s.codec) && options.mixdown == Mixdown::Keep;
+        if let Some(budget) = &budget {
+            // Within a file size, only a track that takes no more than its share stays as it is.
+            copy_ok &= s.bit_rate > 0 && s.bit_rate as f64 <= budget.sound as f64 * 1000.0 * (s.channels as f64 / 2.0).max(0.5);
+        }
         let choice = match wanted {
             AudioCodecChoice::Auto if copy_ok => AudioCodecChoice::Copy,
             AudioCodecChoice::Auto => fallback,
+            // Nothing without a bitrate of its own fits a size.
+            AudioCodecChoice::Flac if budget.is_some() => fallback,
+            AudioCodecChoice::Copy if budget.is_some() && !copy_ok => fallback,
             AudioCodecChoice::Copy if !options.container.allows_audio(&s.codec) => {
                 notes.push(format!("{} audio cannot go into {}: encoded as {}.", media::codec_name(&s.codec), options.container.label(), fallback.label()));
                 fallback
@@ -1016,6 +1152,7 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             continue;
         }
         let channels = match options.mixdown {
+            Mixdown::Keep if budget.as_ref().is_some_and(|b| b.stereo) => s.channels.clamp(1, 2),
             Mixdown::Keep => s.channels.clamp(1, 8),
             Mixdown::Stereo => s.channels.clamp(1, 2),
             Mixdown::Mono => 1,
@@ -1025,7 +1162,7 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             AudioCodecChoice::Ac3 => channels.min(6),
             _ => channels,
         };
-        let kbps = (options.audio_bitrate.max(32) as f64 * (channels as f64 / 2.0).max(0.5)).round() as u32;
+        let kbps = (budget.as_ref().map_or(options.audio_bitrate.max(32), |b| b.sound) as f64 * (channels as f64 / 2.0).max(0.5)).round() as u32;
         let (encoder, needs_rate) = match choice {
             AudioCodecChoice::Aac => ("aac", true),
             AudioCodecChoice::Opus => ("libopus", true),
@@ -1043,7 +1180,11 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
             };
             a.extend([format!("-b:a:{n}"), format!("{kbps}k")]);
         }
-        if channels != s.channels {
+        if choice == AudioCodecChoice::Opus && channels > 2 {
+            // libopus takes surround only as Vorbis lays it out; AC-3 and DTS films have their rear speakers at the side.
+            let layout = ["3.0", "quad", "5.0", "5.1", "6.1", "7.1"][channels as usize - 3];
+            a.extend([format!("-filter:a:{n}"), format!("aformat=channel_layouts={layout}")]);
+        } else if channels != s.channels {
             a.extend([format!("-ac:a:{n}"), channels.to_string()]);
         }
         if choice == AudioCodecChoice::Opus && s.sample_rate != 48000 {
@@ -1077,7 +1218,9 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     }
 
     // Two passes: the first writes only its statistics.
-    let two_pass = options.two_pass && options.rate_control == RateControl::Bitrate && options.accel == Accel::Cpu && reencode;
+    // A file size always takes them where the encoder has them (SVT-AV1 does not through ffmpeg): they hit it closest.
+    let wants_two = budget.is_some() || (options.two_pass && options.rate_control == RateControl::Bitrate);
+    let two_pass = wants_two && options.accel == Accel::Cpu && reencode && codec != VideoCodec::Av1;
     let mut second_pass = None;
     if two_pass {
         let log = output.with_extension("cfpass");
@@ -1103,7 +1246,7 @@ pub fn plan(input: &Path, output: &Path, info: &MediaInfo, options: &VideoOption
     } else {
         a.push(output.to_string_lossy().into_owned());
     }
-    Ok(Plan { args: a, second_pass, duration: (stop - start).max(0.0), notes })
+    Ok(Plan { args: a, second_pass, duration: seconds, notes, same_content, aim: budget.map(|b| b.bytes) })
 }
 
 /// Splits extra options like a command line ("-x265-params \"a=1:b=2\"" -> two items).
@@ -1200,8 +1343,18 @@ fn error_text(lines: &[String]) -> String {
     if tail.is_empty() { "The encoder stopped with an error.".into() } else { tail.join("; ") }
 }
 
-/// Runs one ffmpeg worker to the end, reporting progress (0..1 of `span`), honouring pause and cancel.
-fn run_worker(args: &[String], duration: f64, span: (f64, f64), ctx: &Ctx, priority: Priority, job_object: Option<&crate::win::Job>) -> Result<bool> {
+/// How a worker ended, when not with an error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ran {
+    Done,
+    Canceled,
+    /// Stopped: the output grew past the size it was worth making for.
+    TooLarge,
+}
+
+/// Runs one ffmpeg worker to the end, reporting progress (0..1 of `span`), honouring pause and cancel. It is stopped
+/// when its output passes `most` bytes.
+fn run_worker(args: &[String], duration: f64, span: (f64, f64), most: Option<u64>, ctx: &Ctx, priority: Priority, job_object: Option<&crate::win::Job>) -> Result<Ran> {
     let mut child: Child = worker_command(args, priority)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1211,16 +1364,19 @@ fn run_worker(args: &[String], duration: f64, span: (f64, f64), ctx: &Ctx, prior
         job.assign(&child);
     }
     let out_us = Arc::new(AtomicU64::new(0));
+    let out_bytes = Arc::new(AtomicU64::new(0));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let progress = Arc::clone(&out_us);
+    let (progress, written) = (Arc::clone(&out_us), Arc::clone(&out_bytes));
     let reader = std::thread::spawn(move || {
         if let Some(stdout) = stdout {
             for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
-                if let Some(v) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
-                    if let Ok(us) = v.trim().parse::<i64>() {
-                        progress.store(us.max(0) as u64, Ordering::Relaxed);
-                    }
+                let (name, value) = line.split_once('=').unwrap_or_default();
+                let Ok(value) = value.trim().parse::<i64>() else { continue };
+                match name {
+                    "out_time_us" | "out_time_ms" => progress.store(value.max(0) as u64, Ordering::Relaxed),
+                    "total_size" => written.store(value.max(0) as u64, Ordering::Relaxed),
+                    _ => {}
                 }
             }
         }
@@ -1238,7 +1394,8 @@ fn run_worker(args: &[String], duration: f64, span: (f64, f64), ctx: &Ctx, prior
     });
     let mut suspended = false;
     let status = loop {
-        if ctx.canceled() {
+        let too_large = most.is_some_and(|most| out_bytes.load(Ordering::Relaxed) > most);
+        if ctx.canceled() || too_large {
             if suspended {
                 crate::win::resume_process(&child);
             }
@@ -1246,7 +1403,7 @@ fn run_worker(args: &[String], duration: f64, span: (f64, f64), ctx: &Ctx, prior
             let _ = child.wait();
             let _ = reader.join();
             let _ = error_reader.join();
-            return Ok(false);
+            return Ok(if ctx.canceled() { Ran::Canceled } else { Ran::TooLarge });
         }
         let paused = ctx.shared().is_paused();
         if paused != suspended {
@@ -1255,7 +1412,10 @@ fn run_worker(args: &[String], duration: f64, span: (f64, f64), ctx: &Ctx, prior
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e.into());
+            }
         }
         if duration > 0.0 {
             let done = out_us.load(Ordering::Relaxed) as f64 / 1_000_000.0 / duration;
@@ -1269,7 +1429,26 @@ fn run_worker(args: &[String], duration: f64, span: (f64, f64), ctx: &Ctx, prior
         let lines = errors.lock().map(|l| l.clone()).unwrap_or_default();
         return Err(Error::msg(error_text(&lines)));
     }
-    Ok(true)
+    Ok(Ran::Done)
+}
+
+/// Runs a plan's one or two passes; the statistics between them never stay behind.
+fn run_plan(plan: &Plan, temp: &Path, most: Option<u64>, ctx: &Ctx, priority: Priority, job_object: Option<&crate::win::Job>) -> Result<Ran> {
+    let Some(second) = &plan.second_pass else {
+        return run_worker(&plan.args, plan.duration, (0.0, 1.0), most, ctx, priority, job_object);
+    };
+    let ran = match run_worker(&plan.args, plan.duration, (0.0, 0.5), None, ctx, priority, job_object) {
+        Ok(Ran::Done) => run_worker(second, plan.duration, (0.5, 0.5), most, ctx, priority, job_object),
+        other => other,
+    };
+    let log = temp.with_extension("cfpass");
+    for suffix in ["", "-0.log", "-0.log.mbtree", ".cutree", ".log", ".log.mbtree"] {
+        // Encoders write them under a .temp name until the pass is over.
+        for part in ["", ".temp"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}{part}", log.display()));
+        }
+    }
+    ran
 }
 
 /// Converts one video file into `temp`.
@@ -1279,28 +1458,38 @@ pub fn convert_file(job: &Job, temp: &Path, options: &VideoOptions, ctx: &Ctx, j
         return Err(Error::msg("The file has no video or audio."));
     }
     let crop = if options.crop == Crop::Auto && options.codec != VideoCodec::Copy { detect_crop(&job.input.path, &info, options.priority) } else { None };
-    let plan = plan(&job.input.path, temp, &info, options, crop, ctx.threads.max(1))?;
-    let ok = match &plan.second_pass {
-        Some(second) => {
-            run_worker(&plan.args, plan.duration, (0.0, 0.5), ctx, options.priority, job_object)?
-                && run_worker(second, plan.duration, (0.5, 0.5), ctx, options.priority, job_object)?
+    let limit = (options.target_mb as f64 * 1_000_000.0) as u64;
+    let (mut aim, mut tries) = (1.0, 0);
+    let mut plan = loop {
+        let mut plan = plan_aimed(&job.input.path, temp, &info, options, crop, ctx.threads.max(1), aim)?;
+        let most = ctx.give_up_above.filter(|_| plan.same_content);
+        match run_plan(&plan, temp, most, ctx, options.priority, job_object)? {
+            Ran::Canceled => return Ok(Outcome::default()),
+            Ran::TooLarge => return Ok(Outcome { note: None, original_will_do: true, too_large: true }),
+            Ran::Done => {}
         }
-        None => run_worker(&plan.args, plan.duration, (0.0, 1.0), ctx, options.priority, job_object)?,
+        let Some(planned) = plan.aim else { break plan };
+        let size = std::fs::metadata(temp).map_or(0, |m| m.len()).max(1);
+        if size > limit {
+            if tries < 3 {
+                aim *= limit as f64 / size as f64 * 0.97;
+                tries += 1;
+                continue;
+            }
+            plan.notes.push(format!("It came out larger than asked, at {}.", util::human_bytes(size)));
+        } else if plan.second_pass.is_none() && tries == 0 && size < planned * 85 / 100 {
+            // In one pass (graphics cards, AV1) encoders aim worse: what is far too small gets one better aimed try.
+            aim *= (planned as f64 / size as f64).min(2.5);
+            tries += 1;
+            continue;
+        }
+        break plan;
     };
-    if plan.second_pass.is_some() {
-        let log = temp.with_extension("cfpass");
-        for suffix in ["", "-0.log", "-0.log.mbtree", ".cutree", ".log", ".log.mbtree"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", log.display()));
-        }
-    }
-    if !ok {
-        return Ok(Outcome::default());
-    }
-    let mut notes = plan.notes;
     if let Some((w, h, _, _)) = crop {
-        notes.push(format!("Black bars removed ({w}x{h})."));
+        plan.notes.push(format!("Black bars removed ({w}x{h})."));
     }
-    Ok(Outcome { note: (!notes.is_empty()).then(|| notes.join(" ")) })
+    let notes = plan.notes;
+    Ok(Outcome { note: (!notes.is_empty()).then(|| notes.join(" ")), original_will_do: plan.same_content, too_large: false })
 }
 
 #[cfg(test)]
@@ -1324,6 +1513,69 @@ mod tests {
     }
 
     #[test]
+    fn a_file_size_is_shared_between_sound_and_picture() {
+        let size = |target_mb: f32, codec: VideoCodec| VideoOptions { rate_control: RateControl::Size, target_mb, codec, ..Preset::Compatible.options() };
+        let mut info = info_1080p();
+        info.streams[0].fps = 30.0;
+        let make = |options: &VideoOptions| plan(Path::new("in.mkv"), Path::new("out.mp4"), &info, options, None, 8);
+        // 10 MB for a minute is 1293 kbps: a fifth is left to the sound, and the picture is made smaller for the rest.
+        let ten = make(&size(10.0, VideoCodec::H264)).unwrap();
+        let args = joined(&ten);
+        let kbps = |name: &str| args.split(name).nth(1).unwrap().trim_start().split('k').next().unwrap().parse::<f64>().unwrap();
+        let total = kbps("-b:v") + kbps("-b:a:0") + kbps("-b:a:1");
+        assert!((1230.0..=1294.0).contains(&total), "{total} in {args}");
+        assert!(args.contains("-ac:a:1 2"), "thin surround becomes stereo: {args}");
+        assert!(args.contains("scale=1280:720") && ten.notes.iter().any(|n| n.contains("1280x720")), "{args}");
+        assert!(ten.second_pass.is_some() && !args.contains("-crf"), "two passes hit a size closest: {args}");
+        // A thriftier codec keeps the full picture, and so does a larger size, where compatible sound is not touched.
+        assert!(!joined(&make(&size(10.0, VideoCodec::H265)).unwrap()).contains("scale="));
+        let large = joined(&make(&size(100.0, VideoCodec::H264)).unwrap());
+        assert!(!large.contains("scale=") && !large.contains("-ac:a:1"), "{large}");
+        // Lossless sound has no bitrate to hold to.
+        let flac = VideoOptions { audio_codec: AudioCodecChoice::Flac, ..size(10.0, VideoCodec::H264) };
+        assert!(joined(&make(&flac).unwrap()).contains("-c:a:0 aac"));
+        // A source of 800 kbps is not blown up to the 1293 that would fit.
+        let small = MediaInfo { bit_rate: 800_000, ..info.clone() };
+        let small = joined(&plan(Path::new("in.mkv"), Path::new("out.mp4"), &small, &size(10.0, VideoCodec::H264), None, 8).unwrap());
+        assert!(small.contains("-b:v 640k") && small.contains("-b:a:0 80k"), "{small}");
+        // The next try aims lower or higher with the picture alone.
+        let again = joined(&plan_aimed(Path::new("in.mkv"), Path::new("out.mp4"), &info, &size(10.0, VideoCodec::H264), None, 8, 0.5).unwrap());
+        assert!(again.contains(&format!("-b:v {}k", (kbps("-b:v") / 2.0) as u32)) && again.contains(&format!("-b:a:0 {}k", kbps("-b:a:0"))), "{again}");
+        // SVT-AV1 has no second pass through ffmpeg.
+        assert!(make(&size(10.0, VideoCodec::Av1)).unwrap().second_pass.is_none());
+        let Err(error) = make(&size(0.5, VideoCodec::H264)) else { panic!("half a megabyte cannot hold a minute") };
+        assert!(error.message.contains("too small") && error.message.contains("MB."), "{error}");
+        let fits = |kbps: f64, fps: f64| picture_for(kbps, VideoCodec::H264, Accel::Cpu, (1080, 1920), fps);
+        assert_eq!((fits(5000.0, 30.0), fits(1000.0, 30.0), fits(1000.0, 60.0)), ((1080, 1920), (720, 1280), (540, 960)), "portrait stays portrait");
+    }
+
+    #[test]
+    fn only_codecs_that_can_get_ten_bits() {
+        for (codec, container, format) in [(VideoCodec::Vp9, Container::Webm, "yuv420p"), (VideoCodec::H264, Container::Mp4, "yuv420p"), (VideoCodec::Av1, Container::Mp4, "yuv420p10le")] {
+            let options = VideoOptions { codec, container, ten_bit: true, ..Preset::Balanced.options() };
+            let args = joined(&plan(Path::new("in.mkv"), Path::new("out"), &info_1080p(), &options, None, 8).unwrap());
+            assert!(args.contains(&format!("format={format} ")) && !args.contains("-profile:v 2"), "{codec:?}: {args}");
+        }
+    }
+
+    #[test]
+    fn what_a_plan_leaves_out_or_takes_along() {
+        let mut info = info_1080p();
+        let make = |info: &MediaInfo, options: &VideoOptions| plan(Path::new("in.mkv"), Path::new("out.mkv"), info, options, None, 8);
+        let mkv = VideoOptions { container: Container::Mkv, ..Preset::Balanced.options() };
+        assert!(make(&info, &mkv).unwrap().same_content);
+        assert!(!make(&info, &VideoOptions { rotate: Rotate::Right, ..mkv.clone() }).unwrap().same_content);
+        assert!(!make(&info, &VideoOptions { audio_tracks: AudioTracks::None, ..mkv.clone() }).unwrap().same_content);
+        // The fonts of styled subtitles come along where the container takes them.
+        info.streams.push(Stream { index: 5, kind: "attachment".into(), codec: "ttf".into(), ..Default::default() });
+        assert!(joined(&make(&info, &mkv).unwrap()).contains("-map 0:t -c:t copy"));
+        assert!(!joined(&make(&info, &Preset::Balanced.options()).unwrap()).contains("0:t"));
+        // Sound alone, turned off: nothing is left (ffmpeg would have kept it after all).
+        info.streams.retain(Stream::is_audio);
+        assert!(make(&info, &VideoOptions { audio_tracks: AudioTracks::None, ..mkv }).is_err());
+    }
+
+    #[test]
     fn webm_gets_only_what_it_can_hold() {
         let webm = VideoOptions { container: Container::Webm, codec: VideoCodec::Vp9, ..Preset::Balanced.options() };
         for audio_codec in [AudioCodecChoice::Copy, AudioCodecChoice::Aac, AudioCodecChoice::Flac] {
@@ -1331,12 +1583,43 @@ mod tests {
             let plan = plan(Path::new("in.mkv"), Path::new("out.webm"), &info_1080p(), &options, None, 8).unwrap();
             let args = joined(&plan);
             assert!(args.contains("-c:a:0 libopus") && args.contains("-c:a:1 libopus"), "{audio_codec:?}: {args}");
+            assert!(args.contains("-filter:a:1 aformat=channel_layouts=5.1") && !args.contains("-filter:a:0"), "surround as Opus takes it: {args}");
             assert!(!plan.notes.is_empty(), "{audio_codec:?}: the change is told");
         }
         // H.264 copied as it is cannot go into WebM either: a clear message, not FFmpeg's.
         let copy = VideoOptions { codec: VideoCodec::Copy, ..webm };
         let Err(error) = plan(Path::new("in.mkv"), Path::new("out.webm"), &info_1080p(), &copy, None, 8) else { panic!("H.264 was copied into WebM") };
         assert!(error.to_string().contains("WebM"), "{error}");
+    }
+
+    #[test]
+    fn mov_gets_only_what_it_can_hold() {
+        let mov = VideoOptions { container: Container::Mov, codec: VideoCodec::H264, ..Preset::Balanced.options() };
+        let mut info = info_1080p();
+        info.streams[1].codec = "flac".into();
+        for (audio_codec, told) in [(AudioCodecChoice::Auto, false), (AudioCodecChoice::Copy, true), (AudioCodecChoice::Opus, true), (AudioCodecChoice::Flac, true)] {
+            let plan = plan(Path::new("in.mkv"), Path::new("out.mov"), &info, &VideoOptions { audio_codec, ..mov.clone() }, None, 8).unwrap();
+            assert!(joined(&plan).contains("-c:a:0 aac"), "{audio_codec:?}: {}", joined(&plan));
+            assert_eq!(plan.notes.iter().any(|n| n.contains("into MOV")), told, "{audio_codec:?}: {:?}", plan.notes);
+        }
+        for codec in [VideoCodec::Av1, VideoCodec::Vp9] {
+            let Err(error) = plan(Path::new("in.mkv"), Path::new("out.mov"), &info, &VideoOptions { codec, ..mov.clone() }, None, 8) else { panic!("{codec:?} in MOV") };
+            assert!(error.message.contains("MOV cannot hold"), "{error}");
+        }
+    }
+
+    #[test]
+    fn small_pictures_are_encoded_on_the_cpu() {
+        let mut info = info_1080p();
+        let card = VideoOptions { codec: VideoCodec::H265, accel: Accel::Amd, quality: 25.0, ..Preset::Balanced.options() };
+        let make = |info: &MediaInfo, options: &VideoOptions| plan(Path::new("in.mkv"), Path::new("out.mp4"), info, options, None, 8).unwrap();
+        assert!(joined(&make(&info, &card)).contains("-c:v:0 hevc_amf"));
+        let small = make(&info, &VideoOptions { max_height: 180, ..card.clone() });
+        assert!(joined(&small).contains("-c:v:0 libx265") && joined(&small).contains("crf=24.0") && small.notes.iter().any(|n| n.contains("too small")), "{}", joined(&small));
+        (info.streams[0].width, info.streams[0].height) = (320, 240);
+        assert!(joined(&make(&info, &card)).contains("libx265"));
+        // As far from the usual quality, on each side of it.
+        assert_eq!([1.0, 25.0, 38.0, 51.0].map(|q| VideoCodec::H265.quality_on_cpu(Accel::Amd, q)), [0.0, 24.0, 37.5, 51.0]);
     }
 
     #[test]

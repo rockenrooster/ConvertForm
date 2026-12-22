@@ -186,8 +186,14 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn cf_webp_anim_new(width: u32, height: u32, loops: c_int, options: *const CfWebpOptions) -> *mut CfWebpAnim;
+    fn cf_webp_anim_add(anim: *mut CfWebpAnim, rgba: *const u8, start_ms: c_int) -> c_int;
+    fn cf_webp_anim_finish(anim: *mut CfWebpAnim, end_ms: c_int, out: *mut *mut u8, out_size: *mut usize, err: *mut c_char, errlen: usize) -> c_int;
+    fn cf_webp_anim_free(anim: *mut CfWebpAnim);
     fn cf_heif_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
+    fn cf_heif_decode_planes(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
     fn cf_heif_info(data: *const u8, size: usize, width: *mut u32, height: *mut u32) -> c_int;
+    fn cf_tiff_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
     fn cf_avif_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
     fn cf_jxl_decode(data: *const u8, size: usize, threads: c_int, out: *mut CfImage, err: *mut c_char, errlen: usize) -> c_int;
     fn cf_jxl_encode(
@@ -251,6 +257,17 @@ fn decode_with(
     Ok(image.into_image())
 }
 
+#[repr(C)]
+struct CfWebpAnim {
+    _opaque: [u8; 0],
+}
+
+/// The C encoders read width x height x channels bytes, whatever the slice holds.
+fn enough(pixels: &[u8], width: u32, height: u32, channels: u32) -> Result<()> {
+    let needed = width as usize * height as usize * channels as usize;
+    if needed > 0 && pixels.len() >= needed { Ok(()) } else { Err("The pixels are fewer than the picture's size.".into()) }
+}
+
 pub mod webp {
     use super::*;
 
@@ -294,6 +311,59 @@ pub mod webp {
         pub alpha_quality: u8,
     }
 
+    impl Options {
+        fn native(&self) -> CfWebpOptions {
+            CfWebpOptions {
+                quality: self.quality,
+                method: self.method as c_int,
+                lossless: self.lossless as c_int,
+                near_lossless: self.near_lossless.map_or(100, |v| v.min(99) as c_int),
+                exact: self.exact as c_int,
+                threads: self.threads as c_int,
+                sharp_yuv: self.sharp_yuv as c_int,
+                alpha_quality: self.alpha_quality as c_int,
+            }
+        }
+    }
+
+    /// An animated WebP, made frame by frame.
+    pub struct Animation {
+        raw: *mut CfWebpAnim,
+        frame_size: usize,
+    }
+
+    impl Animation {
+        /// `loops`: how many times it plays; 0 for ever.
+        pub fn new(width: u32, height: u32, loops: u16, options: &Options) -> Result<Self> {
+            let raw = unsafe { cf_webp_anim_new(width, height, loops as c_int, &options.native()) };
+            if raw.is_null() { Err("The WebP animation could not be started.".into()) } else { Ok(Self { raw, frame_size: width as usize * height as usize * 4 }) }
+        }
+
+        /// Adds a whole frame (RGBA), shown from `start_ms` on.
+        pub fn add(&mut self, rgba: &[u8], start_ms: i32) -> Result<()> {
+            if rgba.len() < self.frame_size || unsafe { cf_webp_anim_add(self.raw, rgba.as_ptr(), start_ms) } != 0 {
+                return Err("A frame of the WebP animation could not be encoded.".into());
+            }
+            Ok(())
+        }
+
+        /// The file; the last frame is shown until `end_ms`.
+        pub fn finish(self, end_ms: i32) -> Result<Vec<u8>> {
+            let (mut out, mut size) = (null_mut(), 0usize);
+            let mut err = ErrBuf::new();
+            if unsafe { cf_webp_anim_finish(self.raw, end_ms, &mut out, &mut size, err.ptr(), err.len()) } != 0 {
+                return Err(err.text("The WebP animation could not be written."));
+            }
+            Ok(take_malloc(out, size))
+        }
+    }
+
+    impl Drop for Animation {
+        fn drop(&mut self) {
+            unsafe { cf_webp_anim_free(self.raw) };
+        }
+    }
+
     /// Lossy WebP from YUV 4:2:0 planes in WebP's own range (BT.601 limited): `y` is width x height, `u` and `v` are
     /// (width+1)/2 x (height+1)/2, rows packed.
     pub fn encode_yuv420(y: &[u8], u: &[u8], v: &[u8], width: u32, height: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {
@@ -324,16 +394,8 @@ pub mod webp {
     }
 
     pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {
-        let native = CfWebpOptions {
-            quality: options.quality,
-            method: options.method as c_int,
-            lossless: options.lossless as c_int,
-            near_lossless: options.near_lossless.map_or(100, |v| v.min(99) as c_int),
-            exact: options.exact as c_int,
-            threads: options.threads as c_int,
-            sharp_yuv: options.sharp_yuv as c_int,
-            alpha_quality: options.alpha_quality as c_int,
-        };
+        enough(pixels, width, height, channels)?;
+        let native = options.native();
         let meta = CfMeta::from(meta);
         let (mut out, mut size) = (null_mut(), 0usize);
         let mut err = ErrBuf::new();
@@ -356,6 +418,45 @@ pub mod heif {
 
     pub fn decode(data: &[u8], threads: u32) -> Result<Image> {
         decode_with(cf_heif_decode, data, threads, "HEIF")
+    }
+
+    /// A photo's own Y, Cb and Cr planes, coded as JPEG codes them (8-bit 4:2:0, full range), and an [Image] without
+    /// pixels for its metadata. None for a picture coded otherwise, or one that needs [decode]'s second decoder.
+    pub fn decode_planes(data: &[u8], threads: u32) -> Result<Option<(jpeg::Planes, Image)>> {
+        let mut image = CfImage::empty();
+        let mut err = ErrBuf::new();
+        match unsafe { cf_heif_decode_planes(data.as_ptr(), data.len(), threads.max(1) as c_int, &mut image, err.ptr(), err.len()) } {
+            0 => {}
+            1 => return Ok(None),
+            _ => return Err(err.text("The HEIF file could not be read.")),
+        }
+        let mut image = image.into_image();
+        let (width, height) = (image.width, image.height);
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        let (luma, half) = (width as usize * height as usize, cw as usize * ch as usize);
+        let mut y = std::mem::take(&mut image.pixels);
+        if y.len() != luma + 2 * half {
+            return Ok(None);
+        }
+        let chroma = |at: usize| {
+            let mut plane = pool::take(half);
+            plane.copy_from_slice(&y[at..at + half]);
+            plane
+        };
+        let (u, v) = (chroma(luma), chroma(luma + half));
+        y.truncate(luma);
+        let planes = jpeg::Planes { width, height, planes: [(y, width, height), (u, cw, ch), (v, cw, ch)], icc: image.icc.take() };
+        Ok(Some((planes, image)))
+    }
+}
+
+pub mod tiff {
+    use super::*;
+
+    /// A TIFF's first picture through FFmpeg's reader (faxes, 1-bit scans, palettes, planes apart): the pixels alone.
+    /// Not for JPEG inside TIFF, which it would leave black.
+    pub fn decode(data: &[u8]) -> Result<Image> {
+        decode_with(cf_tiff_decode, data, 1, "TIFF")
     }
 }
 
@@ -383,6 +484,7 @@ pub mod jxl {
     }
 
     pub fn encode(pixels: &[u8], width: u32, height: u32, channels: u32, options: &Options, meta: &Meta) -> Result<Vec<u8>> {
+        enough(pixels, width, height, channels)?;
         let native = CfJxlOptions { distance: options.distance, effort: options.effort as c_int, threads: options.threads.max(1) as c_int };
         let meta = CfMeta::from(meta);
         let (mut out, mut size) = (null_mut(), 0usize);
@@ -488,6 +590,46 @@ mod tests {
         bad[sof + 5..sof + 9].fill(0xFF); // 65,535 x 65,535: more than libjpeg takes
         assert!(super::jpeg::read_header(&bad).is_err());
         assert_eq!(super::jpeg::read_header(&good).map(|h| h.width), Ok(16));
+    }
+
+    #[test]
+    fn both_hevc_decoders_give_the_same_pixels() {
+        unsafe extern "C" {
+            fn cf_heif_decode_by(decoder: *const super::c_char, data: *const u8, size: usize, threads: c_int, out: *mut super::CfImage, err: *mut super::c_char, errlen: usize) -> c_int;
+        }
+        let data = include_bytes!("../../cf-core/assets/check-tiled.heic");
+        let decode = |name: &std::ffi::CStr| {
+            let mut image = super::CfImage::empty();
+            let mut err = super::ErrBuf::new();
+            let rc = unsafe { cf_heif_decode_by(name.as_ptr(), data.as_ptr(), data.len(), 1, &mut image, err.ptr(), err.len()) };
+            assert_eq!(rc, 0, "{name:?}: {}", err.text("failed"));
+            image.into_image()
+        };
+        let (fast, reference) = (decode(c"ffmpeg"), decode(c"libde265"));
+        assert_eq!((fast.width, fast.height, fast.channels), (2048, 1536, 3));
+        assert!(fast.pixels == reference.pixels);
+        assert!(super::heif::decode_planes(data, 1).unwrap().is_some(), "coded as JPEG codes it");
+    }
+
+    /// The tiled sample with other names in its HEVC header: full range or not, primaries, transfer and matrix.
+    fn named(full_range: u8, names: [u8; 3]) -> Vec<u8> {
+        let mut heic = include_bytes!("../../cf-core/assets/check-tiled.heic").to_vec();
+        let bits = |names: [u8; 3]| (0..24).map(move |k| names[k / 8] >> (7 - k % 8) & 1);
+        let at = (0..heic.len() * 8 - 24).find(|&i| bits([12, 1, 6]).enumerate().all(|(k, b)| heic[(i + k) / 8] >> (7 - (i + k) % 8) & 1 == b)).expect("its own names");
+        let mut set = |i: usize, b: u8| heic[i / 8] = heic[i / 8] & !(0x80 >> (i % 8)) | b << (7 - i % 8);
+        set(at - 2, full_range);
+        bits(names).enumerate().for_each(|(k, b)| set(at + k, b));
+        heic
+    }
+
+    #[test]
+    fn heic_planes_come_as_they_are_coded() {
+        let planes = |heic: Vec<u8>| super::heif::decode_planes(&heic, 1).unwrap().map(|(planes, _)| planes.planes);
+        // The sample names Display P3, as an iPhone does. libheif, left to itself, sends that through RGB and back.
+        let phone = planes(named(1, [12, 1, 6])).expect("coded as JPEG codes it");
+        assert!(planes(named(1, [1, 13, 6])).as_ref() == Some(&phone) && planes(named(1, [2, 2, 2])).as_ref() == Some(&phone));
+        // Another matrix or range is for libheif's own conversion.
+        assert!(planes(named(1, [1, 13, 1])).is_none() && planes(named(0, [12, 1, 6])).is_none());
     }
 
     #[test]

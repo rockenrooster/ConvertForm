@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::input::InputFile;
-use crate::plan::{Action, Planned};
+use crate::plan::{Action, Existing, Planned};
 use crate::{Error, Result, util, win};
 
 /// One file of a batch, with where its output goes.
@@ -66,6 +66,10 @@ impl Status {
 pub struct Outcome {
     /// Something worth telling (an animation's first frame was used, damaged packets were skipped).
     pub note: Option<String>,
+    /// The output holds what the original does, only coded anew: where it is not smaller, the original would do as well.
+    pub original_will_do: bool,
+    /// The output was given up on: it had grown past [Ctx::give_up_above].
+    pub too_large: bool,
 }
 
 /// The state of a running batch, shared by the workers and the window.
@@ -160,6 +164,10 @@ impl Shared {
         let mut all: Vec<(usize, String)> = self.messages.lock().map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default();
         all.sort_by_key(|(k, _)| *k);
         all
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.messages.lock().map_or(0, |m| m.len())
     }
 
     pub fn finished_count(&self) -> usize {
@@ -266,6 +274,8 @@ pub struct Ctx<'a> {
     shared: &'a Shared,
     /// How many threads this one file may use (more when few files are left).
     pub threads: u32,
+    /// An output of the same content larger than this is not worth finishing ([RunOptions::only_smaller]).
+    pub give_up_above: Option<u64>,
 }
 
 impl Ctx<'_> {
@@ -302,6 +312,9 @@ pub struct RunOptions {
     pub cpu_threads: usize,
     /// The workers' thread priority (the window's thread stays normal).
     pub priority: win::Priority,
+    /// Where the result is not smaller than the original, the original goes into the output folder instead.
+    pub only_smaller: bool,
+    pub existing: Existing,
 }
 
 /// How many files run at once when the count is automatic. With no more files than logical CPUs, one worker each.
@@ -417,10 +430,11 @@ fn worker(shared: &Shared, next: &AtomicUsize, options: RunOptions, work: &(dyn 
         let threads = (options.cpu_threads / remaining.min(options.workers).max(1)).max(1) as u32;
         shared.running.fetch_add(1, Ordering::Relaxed);
         shared.set_status(index, Status::Running);
-        let ctx = Ctx { index, shared, threads };
+        let ctx = Ctx { index, shared, threads, give_up_above: options.only_smaller.then_some(job.input.size) };
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| one(job, &ctx, options, work))).unwrap_or_else(|panic| {
             let text = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
             crate::log::write(&format!("worker panic on {}: {text}", job.input.path.display()));
+            let _ = std::fs::remove_file(util::temp_path_for(&job.output));
             Err(Error::msg(format!("Internal error: {text}")))
         });
         shared.running.fetch_sub(1, Ordering::Relaxed);
@@ -439,6 +453,14 @@ fn worker(shared: &Shared, next: &AtomicUsize, options: RunOptions, work: &(dyn 
                 if let Some(note) = note {
                     shared.set_message(index, note);
                 }
+                shared.set_status(index, Status::Done);
+                shared.done.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Finished::Kept(note)) => {
+                shared.out_size[index].store(job.input.size, Ordering::Relaxed);
+                shared.input_bytes_done.fetch_add(job.input.size, Ordering::Relaxed);
+                shared.output_bytes_done.fetch_add(job.input.size, Ordering::Relaxed);
+                shared.set_message(index, note);
                 shared.set_status(index, Status::Done);
                 shared.done.fetch_add(1, Ordering::Relaxed);
             }
@@ -466,6 +488,8 @@ fn file_name(path: &Path) -> String {
 
 enum Finished {
     Converted { bytes: u64, note: Option<String> },
+    /// The original was put into the output folder: the result would have been larger.
+    Kept(String),
     Skipped(String),
     Canceled,
 }
@@ -499,6 +523,10 @@ fn one(job: &Job, ctx: &Ctx, options: RunOptions, work: &(dyn Fn(&Job, &Path, &C
             return Err(error);
         }
     };
+    if options.only_smaller && outcome.original_will_do && (outcome.too_large || std::fs::metadata(&temp).is_ok_and(|m| m.len() >= job.input.size)) {
+        let _ = std::fs::remove_file(&temp);
+        return keep_original(job, shared, options);
+    }
     let bytes = match std::fs::metadata(&temp) {
         Ok(meta) if meta.len() > 0 => meta.len(),
         _ => {
@@ -516,6 +544,48 @@ fn one(job: &Job, ctx: &Ctx, options: RunOptions, work: &(dyn Fn(&Job, &Path, &C
         return Err(error.context(format!("Could not save {}", job.output.display())));
     }
     Ok(Finished::Converted { bytes, note: outcome.note })
+}
+
+/// Copies the original into the output folder, under the output's name with its own extension. Nothing is written when
+/// that is the original's own folder.
+fn keep_original(job: &Job, shared: &Shared, options: RunOptions) -> Result<Finished> {
+    let input = &job.input.path;
+    let own_folder = matches!((input.parent(), job.output.parent()), (Some(a), Some(b)) if win::same_file(a, b));
+    if own_folder {
+        return Ok(Finished::Skipped("The result was larger than the original: nothing was written.".into()));
+    }
+    // One at a time, from finding a free name to having the file there: two workers must not find the same one.
+    static COPYING: Mutex<()> = Mutex::new(());
+    let _one = COPYING.lock().unwrap_or_else(|e| e.into_inner());
+    let extension = input.extension().unwrap_or_default();
+    let mut output = job.output.with_extension(extension);
+    let taken = |path: &Path| path.exists() && (options.existing != Existing::Replace || shared.output_is_an_input(path));
+    if options.existing == Existing::Skip && output.exists() {
+        return Ok(Finished::Skipped("Skipped: the original is in the output folder already.".into()));
+    }
+    let stem = output.file_stem().unwrap_or_default().to_os_string();
+    for n in 2.. {
+        if !taken(&output) {
+            break;
+        }
+        let mut name = stem.clone();
+        name.push(format!(" ({n})"));
+        output = job.output.with_file_name(name).with_added_extension(extension);
+    }
+    let temp = util::temp_path_for(&output);
+    let copied = std::fs::copy(input, &temp).map_err(Error::from).and_then(|_| {
+        if options.keep_dates
+            && let Some(times) = win::file_times(input)
+        {
+            win::set_file_times(&temp, Some(times.created), Some(times.modified));
+        }
+        util::commit_temp(&temp, &output)
+    });
+    if let Err(error) = copied {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.context(format!("Could not save {}", output.display())));
+    }
+    Ok(Finished::Kept(format!("The result was larger, so the original was copied: {}.", file_name(&output))))
 }
 
 #[cfg(test)]
@@ -560,7 +630,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new(jobs(&dir, 8));
-        let options = RunOptions { workers: 4, keep_dates: true, cpu_threads: 8, priority: win::Priority::BelowNormal };
+        let options = RunOptions { workers: 4, keep_dates: true, cpu_threads: 8, priority: win::Priority::BelowNormal, only_smaller: false, existing: Existing::Rename };
         run(&shared, options, &|job, temp, _ctx| {
             if job.input.path.ends_with("in5.txt") {
                 return Err(Error::msg("bad\nfile"));
@@ -588,6 +658,39 @@ mod tests {
     }
 
     #[test]
+    fn the_original_is_kept_where_the_result_is_larger() {
+        let dir = std::env::temp_dir().join(format!("cf-smaller-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let job = |n: usize, output: PathBuf| {
+            let path = dir.join(format!("in{n}.jpg"));
+            std::fs::write(&path, vec![b'0' + n as u8; 10]).unwrap();
+            Job { input: InputFile { path, relative: format!("in{n}.jpg").into(), size: 10, kind: Kind::Image }, output, skip: false, renamed: false }
+        };
+        std::fs::write(dir.join("out/in1.jpg"), "someone's").unwrap();
+        // Smaller; larger; larger but not the same content (a cut, a resize); larger, beside the original.
+        let jobs: Vec<Job> = (0..3).map(|n| job(n, dir.join(format!("out/in{n}.webp")))).chain([job(3, dir.join("in3.webp"))]).collect();
+        let shared = Shared::new(jobs);
+        let options = RunOptions { workers: 1, keep_dates: true, cpu_threads: 1, priority: win::Priority::Normal, only_smaller: true, existing: Existing::Rename };
+        run(&shared, options, &|job, temp, ctx| {
+            assert_eq!(ctx.give_up_above, Some(10));
+            std::fs::write(temp, vec![0; if ctx.index == 0 { 4 } else { 30 }])?;
+            let _ = job;
+            Ok(Outcome { original_will_do: ctx.index != 2, ..Default::default() })
+        });
+        let size = |name: &str| std::fs::metadata(dir.join(name)).map(|m| m.len()).ok();
+        assert_eq!((size("out/in0.webp"), size("out/in0.jpg")), (Some(4), None));
+        // The file that was there already is not touched.
+        assert_eq!((size("out/in1.webp"), std::fs::read(dir.join("out/in1 (2).jpg")).unwrap()), (None, b"1111111111".to_vec()));
+        assert_eq!(std::fs::read(dir.join("out/in1.jpg")).unwrap(), b"someone's");
+        assert_eq!(size("out/in2.webp"), Some(30));
+        assert_eq!((size("in3.webp"), shared.status(3)), (None, Status::Skipped));
+        assert_eq!((shared.done.load(Ordering::Relaxed), shared.output_size(1)), (3, 10));
+        assert!(shared.message(1).unwrap().contains("in1 (2).jpg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_input_is_never_replaced() {
         let dir = std::env::temp_dir().join(format!("cf-batch-self-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -602,7 +705,7 @@ mod tests {
             renamed: false,
         };
         let shared = Shared::new(vec![job]);
-        run(&shared, RunOptions { workers: 1, keep_dates: false, cpu_threads: 1, priority: win::Priority::Normal }, &|_, temp, _| {
+        run(&shared, RunOptions { workers: 1, keep_dates: false, cpu_threads: 1, priority: win::Priority::Normal, only_smaller: false, existing: Existing::Rename }, &|_, temp, _| {
             std::fs::write(temp, "new")?;
             Ok(Outcome::default())
         });
@@ -618,7 +721,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shared = Shared::new(jobs(&dir, 6));
         let counter = AtomicUsize::new(0);
-        run(&shared, RunOptions { workers: 1, keep_dates: false, cpu_threads: 1, priority: win::Priority::Normal }, &|job, temp, ctx| {
+        run(&shared, RunOptions { workers: 1, keep_dates: false, cpu_threads: 1, priority: win::Priority::Normal, only_smaller: false, existing: Existing::Rename }, &|job, temp, ctx| {
             if counter.fetch_add(1, Ordering::SeqCst) == 1 {
                 ctx.shared().request_cancel();
             }

@@ -29,6 +29,7 @@ Common:
   --layout keep|full|flat|beside        folder layout (default: keep dropped folders)
   --existing replace|skip|rename        an output that exists already
   --suffix <text>         added to output names
+  --only-smaller          where the result is larger than the original, copy the original instead
   --only image|audio|video              convert only this kind
   --threads <n>           worker threads for images and audio (default: all)
   --priority low|below|normal
@@ -52,8 +53,10 @@ Video:
   --preset balanced|compatible|smallest|gpu|fast1080|web|remux
   --codec h264|h265|av1|vp9|copy    --accel cpu|nvidia|amd|intel
   --container mp4|mkv|webm|mov      --crf <q>     --speed <0-6>    --max <W>x<H>
-  --ten-bit | --eight-bit           (10-bit: H.265, AV1, VP9; no banding, keeps HDR)
+  --ten-bit | --eight-bit           (10-bit: H.265 and AV1; no banding, keeps HDR)
   --video-audio auto|copy|aac|opus|ac3|mp3|flac   --video-audio-bitrate <kbps>
+  --size <MB>             each file at most this large (the picture is made smaller when the size needs it)
+  --video-bitrate <kbps>  an average bitrate    --two-pass
   --encoder-params <k=v:k=v>        added to x264-params, x265-params or svtav1-params (CPU encoders)
   --rotate 90|180|270     clockwise   --flip   --sharpen off|light|medium|strong   --grayscale
   --start <time>          --end <time>          each file's range, as 1:30 or 90 (seconds)
@@ -115,6 +118,7 @@ fn convert(args: &[String]) -> Result<i32, String> {
     let mut layout: Option<Layout> = None;
     let mut existing: Option<Existing> = None;
     let mut suffix: Option<String> = None;
+    let mut only_smaller = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -141,6 +145,7 @@ fn convert(args: &[String]) -> Result<i32, String> {
                     other => return Err(format!("--existing: unknown '{other}'")),
                 })
             }
+            "--only-smaller" => only_smaller = true,
             "--suffix" => suffix = Some(value(args, &mut i, arg)?.to_string()),
             "--only" => {
                 only = Some(match value(args, &mut i, arg)? {
@@ -301,6 +306,15 @@ fn convert(args: &[String]) -> Result<i32, String> {
                 }
             }
             "--crf" => settings.video.options.quality = number(value(args, &mut i, arg)?, arg)?,
+            "--size" => {
+                settings.video.options.rate_control = cf_core::video::RateControl::Size;
+                settings.video.options.target_mb = number(value(args, &mut i, arg)?, arg)?;
+            }
+            "--video-bitrate" => {
+                settings.video.options.rate_control = cf_core::video::RateControl::Bitrate;
+                settings.video.options.bitrate_kbps = number(value(args, &mut i, arg)?, arg)?;
+            }
+            "--two-pass" => settings.video.options.two_pass = true,
             "--speed" => settings.video.options.speed = number::<u8>(value(args, &mut i, arg)?, arg)?.min(6),
             "--max" => {
                 let (w, h) = size(value(args, &mut i, arg)?, arg)?;
@@ -375,6 +389,7 @@ fn convert(args: &[String]) -> Result<i32, String> {
         if let Some(existing) = existing {
             destination.existing = existing;
         }
+        destination.only_smaller |= only_smaller;
         if let Some(suffix) = &suffix {
             destination.name_suffix = suffix.clone();
         }

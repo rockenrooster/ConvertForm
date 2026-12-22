@@ -193,7 +193,7 @@ pub struct AudioOptions {
     /// The FLAC level is chosen (Settings). Off: always 5, the standard every player handles; above 5 some car stereos
     /// and other hardware players cannot play the files.
     pub flac_custom_level: bool,
-    /// 0 = same as source (16 or 24); 16, 24 or 32 (float, WAV/AIFF).
+    /// 0 = same as source (16 or 24); 16, 24 or 32 (float, WAV only).
     pub bit_depth: u32,
     /// 0 = same as source.
     pub sample_rate: u32,
@@ -290,7 +290,8 @@ impl AudioOptions {
         }
         let asked = match self.format {
             AudioFormat::Mp3 if self.mp3_vbr => [245, 225, 190, 175, 165, 130, 115, 100, 85, 65][self.mp3_quality.min(9) as usize],
-            AudioFormat::Vorbis => 64 + 32 * (self.vorbis_quality.max(0) as u32),
+            // libvorbis' own figures for a 44.1 kHz stereo song.
+            AudioFormat::Vorbis => [64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 500][self.vorbis_quality.clamp(0, 10) as usize],
             _ => self.effective_bitrate(),
         } as i64
             * 1000;
@@ -379,7 +380,8 @@ pub fn convert_file(job: &Job, temp: &Path, options: &AudioOptions, ctx: &Ctx) -
     {
         notes.push(format!("{damaged} damaged packet{} skipped.", if damaged == 1 { " was" } else { "s were" }));
     }
-    Ok(Outcome { note: (!notes.is_empty()).then(|| notes.join(" ")) })
+    let as_it_was = options.normalize == Normalize::Off && options.sample_rate == 0 && options.channels == Channels::Keep && options.keep_tags && info.video().is_none();
+    Ok(Outcome { note: (!notes.is_empty()).then(|| notes.join(" ")), original_will_do: as_it_was, too_large: false })
 }
 
 #[cfg(test)]

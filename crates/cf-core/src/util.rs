@@ -56,7 +56,7 @@ pub fn parse_time(text: &str) -> Option<f64> {
         }
         seconds = seconds * 60.0 + value;
     }
-    Some(seconds)
+    Some(seconds).filter(|s| s.is_finite())
 }
 
 /// A file's extension, lower case, without the dot ("" when there is none).

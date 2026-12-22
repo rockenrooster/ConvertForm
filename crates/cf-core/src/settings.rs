@@ -20,6 +20,8 @@ pub struct Destination {
     pub layout: Layout,
     pub existing: Existing,
     pub name_suffix: String,
+    /// Where the result is not smaller than the original, the original is copied instead.
+    pub only_smaller: bool,
 }
 
 impl Destination {
@@ -29,7 +31,7 @@ impl Destination {
             "Music" => "Music",
             _ => "Videos",
         });
-        Self { folder: base.join("ConvertForm"), layout, existing, name_suffix: String::new() }
+        Self { folder: base.join("ConvertForm"), layout, existing, name_suffix: String::new(), only_smaller: false }
     }
 }
 
