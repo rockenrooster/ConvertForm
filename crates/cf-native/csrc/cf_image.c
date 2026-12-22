@@ -430,6 +430,9 @@ static BOOL CALLBACK heif_init_once(PINIT_ONCE once, PVOID param, PVOID *context
     (void)once;
     (void)param;
     (void)context;
+    /* libheif loads every DLL in its plugin folder, and vcpkg builds it with an empty one: the root of the current drive,
+     * where a USB stick or a disk image can have anything. "|" cannot be a folder. */
+    _putenv_s("LIBHEIF_PLUGIN_PATH", "|");
     heif_init(NULL);
     cf_hevc_register();
     return TRUE;

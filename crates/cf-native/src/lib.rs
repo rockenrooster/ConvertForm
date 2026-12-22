@@ -611,6 +611,16 @@ mod tests {
         assert!(super::heif::decode_planes(data, 1).unwrap().is_some(), "coded as JPEG codes it");
     }
 
+    #[test]
+    fn libheif_has_no_plugin_folder() {
+        unsafe extern "C" {
+            fn heif_get_plugin_directories() -> *const *const super::c_char;
+        }
+        super::heif::info(b"");
+        let folder = unsafe { std::ffi::CStr::from_ptr(*heif_get_plugin_directories()) };
+        assert_eq!(folder, c"|", "an empty one is the root of the current drive, whose DLLs would all be loaded");
+    }
+
     /// The tiled sample with other names in its HEVC header: full range or not, primaries, transfer and matrix.
     fn named(full_range: u8, names: [u8; 3]) -> Vec<u8> {
         let mut heic = include_bytes!("../../cf-core/assets/check-tiled.heic").to_vec();

@@ -24,6 +24,7 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
@@ -115,6 +116,11 @@ pub fn show_in_folder(path: &Path) {
 pub fn message_box(title: &str, text: &str) {
     let (title, text) = (to_wide(title), to_wide(text));
     unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
+}
+
+/// Takes the current folder out of Windows' search for DLLs: for a file sent from a USB stick, that folder is the stick's.
+pub fn no_dlls_from_the_current_folder() {
+    unsafe { SetDllDirectoryW([0u16].as_ptr()) };
 }
 
 /// Lets a GUI-subsystem exe print to the console it was started from (the command line). False when there is none.

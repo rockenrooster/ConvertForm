@@ -4,6 +4,9 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- Security: opening a HEIC photo loaded every DLL in the root of the current drive, in all versions so far. A USB stick
+  or a disk image could have run code that way. ConvertForm looks for DLLs neither there nor in the current folder now.
+
 ## 0.1.0.9
 
 - HEIC photos convert about twice as fast (batches of 48: 2.3 times to JPEG, 1.6 times to WebP).
