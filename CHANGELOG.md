@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.10
+
 - Security: opening a HEIC photo loaded every DLL in the root of the current drive, in all versions so far. A USB stick
   or a disk image could have run code that way. ConvertForm looks for DLLs neither there nor in the current folder now,
   and the portable version takes Windows' own only from Windows, not from the folder it lies in.
