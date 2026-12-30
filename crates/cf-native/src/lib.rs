@@ -5,6 +5,7 @@
 pub mod av;
 pub mod jpeg;
 pub mod pool;
+pub mod stop;
 
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::null_mut;
@@ -576,6 +577,35 @@ mod tests {
         let image = super::jxl::decode(&file, 1).unwrap();
         let [r, g, b] = [image.pixels[0], image.pixels[1], image.pixels[2]];
         assert!(r > 200 && g < 50 && b < 50, "red came back as {r} {g} {b}");
+    }
+
+    #[test]
+    fn a_stopped_batch_ends_the_slow_encoders() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (w, h) = (256u32, 192u32);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let (y, uv) = (vec![90u8; (w * h) as usize], vec![128u8; (w * h / 4) as usize]);
+        let meta = super::Meta::default();
+        let jpeg_options = super::jpeg::EncodeOptions { quality: 90, subsampling: super::jpeg::TJSAMP_420, progressive: false, optimize: false };
+        let jpeg = super::jpeg::encode(&rgb, w, h, 3, &jpeg_options, None).unwrap();
+        let webp = |lossless| super::webp::Options { quality: 85.0, method: 4, lossless, near_lossless: None, exact: false, threads: true, sharp_yuv: false, alpha_quality: 100 };
+        let jxl = super::jxl::Options { distance: 1.0, effort: 7, threads: 2 };
+        let encoders: [(&str, &dyn Fn() -> super::Result<Vec<u8>>); 5] = [
+            ("WebP", &|| super::webp::encode(&rgb, w, h, 3, &webp(false), &meta)),
+            ("lossless WebP", &|| super::webp::encode(&rgb, w, h, 3, &webp(true), &meta)),
+            ("WebP from planes", &|| super::webp::encode_yuv420(&y, &uv, &uv, w, h, &webp(false), &meta)),
+            ("JPEG XL", &|| super::jxl::encode(&rgb, w, h, 3, &jxl, &meta)),
+            ("JPEG XL from JPEG", &|| super::jxl::from_jpeg(&jpeg, 7, 2)),
+        ];
+        let stop = AtomicBool::new(false);
+        for (name, encode) in encoders {
+            let plain = encode().unwrap();
+            stop.store(false, Ordering::Relaxed);
+            assert_eq!(super::stop::stoppable(&stop, encode).unwrap(), plain, "{name}: being stoppable changes nothing");
+            stop.store(true, Ordering::Relaxed);
+            assert!(super::stop::stoppable(&stop, encode).is_err(), "{name} ends when stopped");
+            assert_eq!(encode().unwrap(), plain, "{name}: the flag is gone afterwards");
+        }
     }
 
     #[test]

@@ -372,6 +372,8 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
         {
             return Ok(Converted { bytes, splice: None, width: header.width, height: header.height, note: None, same_size: true });
         }
+        // Stopped, not refused: no second try the long way.
+        go_on()?;
     }
 
     if kind == Sniffed::Jpeg
@@ -404,6 +406,7 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
         },
         _ => decode(data, kind, extension, options, threads)?,
     };
+    go_on()?;
     let Decoded { raster, source, orientation, icc, exif, xmp, iptc, note } = decoded;
 
     // Resize in stored orientation, then turn upright (fewer pixels to turn). The target comes from the picture's own
@@ -415,6 +418,7 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
     let (stored_w, stored_h) = if turned { (target_h, target_w) } else { (target_w, target_h) };
     let raster = raster.resize(stored_w, stored_h, options.filter)?;
     let raster = raster.orient(orientation);
+    go_on()?;
 
     // Metadata for the output.
     let icc = icc.filter(|_| options.metadata != Metadata::StripAll);
@@ -427,6 +431,12 @@ pub fn convert(data: &[u8], extension: &str, options: &ImageOptions, threads: u3
     let bytes = encode(raster, options, &meta, iptc.as_deref(), threads)?;
     let splice = if options.format == OutputFormat::Jpeg { meta::jpeg_marker_splice(&bytes, meta.exif, meta.xmp, iptc.as_deref()) } else { None };
     Ok(Converted { bytes, splice, width, height, note, same_size: (target_w, target_h) == (display_w, display_h) })
+}
+
+/// An error once the batch was stopped: nothing more is done for a picture nobody waits for. Asked between the steps
+/// (the slow encoders ask for themselves while they work).
+fn go_on() -> Result<()> {
+    if cf_native::stop::requested() { Err(Error::msg("Stopped.")) } else { Ok(()) }
 }
 
 /// A lossy WebP whose planes libwebp takes as they are (sharp YUV wants the RGB).
@@ -537,6 +547,7 @@ fn planes_to_webp(
     options: &ImageOptions,
     threads: u32,
 ) -> Result<Converted> {
+    go_on()?;
     // JPEG (JFIF) stores full-range BT.601; WebP stores Y in 16-235 and chroma in 16-240.
     let luma: [u8; 256] = std::array::from_fn(|v| (16.0 + v as f32 * 219.0 / 255.0 + 0.5) as u8);
     let chroma: [u8; 256] = std::array::from_fn(|v| (128.0 + (v as f32 - 128.0) * 224.0 / 255.0 + 0.5).clamp(0.0, 255.0) as u8);
@@ -584,6 +595,7 @@ fn heif_photo(data: &[u8], options: &ImageOptions, threads: u32) -> Result<Optio
     let Some((mut planes, info)) = cf_native::heif::decode_planes(data, threads).map_err(Error::msg)? else {
         return Ok(None);
     };
+    go_on()?;
     let source = (planes.width, planes.height);
     let size = options.working_size(source.0, source.1);
     if lossy_webp(options) && size.0 <= 16_383 && size.1 <= 16_383 {
@@ -1141,6 +1153,19 @@ fn encode_ico(raster: Raster, options: &ImageOptions) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_batch_ends_a_conversion_between_its_steps() {
+        let raster = Raster::new(64, 48, 3, vec![120; 64 * 48 * 3]).unwrap();
+        let png = encode_png(&raster, 1, &cf_native::Meta::default()).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        for format in OutputFormat::ALL {
+            let options = ImageOptions { format, ..Default::default() };
+            let stopped = cf_native::stop::stoppable(&stop, || convert(&png, "png", &options, 1));
+            assert_eq!(stopped.err().map(|e| e.message).as_deref(), Some("Stopped."), "{}", format.label());
+            assert!(convert(&png, "png", &options, 1).is_ok(), "{}", format.label());
+        }
+    }
 
     #[test]
     fn target_sizes_follow_resizer3() {

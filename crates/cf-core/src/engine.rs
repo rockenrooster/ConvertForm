@@ -54,7 +54,7 @@ pub fn prepare(kind: Kind, files: &[InputFile], settings: &Settings) -> Result<A
 fn image_file(job: &Job, temp: &Path, options: &image::ImageOptions, ctx: &Ctx) -> Result<Outcome> {
     let data = read_pooled(&job.input.path)?;
     let extension = util::extension_lower(&job.input.path);
-    let converted = image::convert(&data, &extension, options, ctx.threads);
+    let converted = cf_native::stop::stoppable(&ctx.shared().cancel, || image::convert(&data, &extension, options, ctx.threads));
     cf_native::pool::give(data);
     let converted = converted?;
     if ctx.canceled() {

@@ -138,7 +138,8 @@ $rustflags = "target.x86_64-pc-windows-msvc.rustflags=[$($remaps -join ', ')]"
 Push-Location $root
 try { Run cargo build --release --locked -p cf-app --config $rustflags }
 finally { Pop-Location }
-$builtExe = Join-Path $root "target\release\ConvertForm.exe"
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+$builtExe = Join-Path $targetDir "release\ConvertForm.exe"
 
 # The exe must start on a clean Windows: no Visual C++ runtime DLLs.
 $exeText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($builtExe))

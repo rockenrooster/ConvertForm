@@ -446,10 +446,12 @@ impl App {
         let tab = &self.tabs[tab_index(kind)];
         let running = tab.is_running();
         let batch: Option<Arc<Shared>> = tab.batch.clone();
+        // Stop was clicked, and the running files are being ended.
+        let stopping = running && batch.as_ref().is_some_and(|b| b.canceled());
         ui.add_space(6.0);
         if let Some(batch) = &batch {
             let progress = batch.progress() as f32;
-            let color = if batch.is_paused() { theme::CAUTION } else { accent };
+            let color = if batch.is_paused() || stopping { theme::CAUTION } else { accent };
             theme::bar(ui, progress, color, 8.0);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -476,12 +478,17 @@ impl App {
                     parts.push(format!("{} → {} ({}{:.0}%)", human_bytes(before), human_bytes(after), if saved >= 0.0 { "−" } else { "+" }, saved.abs()));
                 }
                 parts.push(human_duration(elapsed));
-                if running && progress > 0.02 && progress < 1.0 {
+                if running && !stopping && progress > 0.02 && progress < 1.0 {
                     let left = elapsed.as_secs_f64() * (1.0 - progress as f64) / progress as f64;
                     parts.push(format!("about {} left", human_duration(Duration::from_secs_f64(left))));
                 }
                 if batch.is_paused() {
                     parts.push("paused".into());
+                }
+                if stopping {
+                    ui.label(RichText::new(stopping_text(batch.running.load(Ordering::Relaxed))).font(theme::semibold(14.0)).color(theme::CAUTION));
+                } else if batch.canceled() {
+                    parts.push("stopped".into());
                 }
                 ui.label(RichText::new(parts.join("  ·  ")).color(theme::QUIET));
             });
@@ -505,7 +512,13 @@ impl App {
             let where_to = if beside { "next to the originals".to_string() } else { destination.folder.display().to_string() };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let button = |text: &str| egui::Button::new(text.to_owned()).min_size(Vec2::new(96.0, 38.0));
-                if running {
+                if stopping {
+                    // In Stop's place on the very next frame, and nothing to click again.
+                    let text = RichText::new("Stopping…").font(theme::semibold(14.0)).color(theme::BG);
+                    ui.add(egui::Button::new(text).fill(theme::CAUTION).sense(egui::Sense::hover()).min_size(Vec2::new(96.0, 38.0)))
+                        .on_hover_text("The files in progress are being ended. Finished files stay.");
+                    ui.add(egui::Spinner::new().size(20.0).color(theme::CAUTION));
+                } else if running {
                     if ui.add(egui::Button::new(RichText::new("Stop").font(theme::semibold(14.0))).min_size(Vec2::new(96.0, 38.0))).clicked() {
                         stop = true;
                     }
@@ -538,6 +551,7 @@ impl App {
         }
         if stop {
             self.tabs[tab_index(kind)].cancel();
+            ui.ctx().request_repaint();
         }
         if toggle_pause && let Some(batch) = &batch {
             batch.set_paused(!batch.is_paused());
@@ -829,7 +843,7 @@ impl App {
         } else {
             let p = running.iter().map(|b| b.progress()).sum::<f64>() / running.len() as f64;
             let k = (p * 1000.0) as u64;
-            if running.iter().any(|b| b.is_paused()) { win::Progress::Paused(k) } else { win::Progress::Normal(k) }
+            if running.iter().any(|b| b.is_paused() || b.canceled()) { win::Progress::Paused(k) } else { win::Progress::Normal(k) }
         };
         taskbar.show(hwnd, progress);
     }
@@ -877,6 +891,14 @@ impl App {
             })));
         }
         ctx.request_repaint_after(Duration::from_millis(30));
+    }
+}
+
+fn stopping_text(running: usize) -> String {
+    match running {
+        0 => "Stopping…".into(),
+        1 => "Stopping… 1 file to end".into(),
+        n => format!("Stopping… {n} files to end"),
     }
 }
 

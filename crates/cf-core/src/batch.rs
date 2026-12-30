@@ -396,7 +396,13 @@ pub fn run(shared: &Arc<Shared>, options: RunOptions, work: &(dyn Fn(&Job, &Path
 /// so idle threads near the end of a batch help the last files.
 pub fn run_in_pool(shared: &Arc<Shared>, options: RunOptions, work: &(dyn Fn(&Job, &Path, &Ctx) -> Result<Outcome> + Sync)) {
     let workers = options.workers.clamp(1, shared.total().max(1));
-    let pool = match rayon::ThreadPoolBuilder::new().num_threads(options.workers.max(2)).thread_name(|i| format!("cf-image-{i}")).build() {
+    let pool = match rayon::ThreadPoolBuilder::new()
+        .num_threads(options.workers.max(2))
+        .thread_name(|i| format!("cf-image-{i}"))
+        // Every thread of the pool, not only those that come to run a worker: the others help with resizing.
+        .start_handler(move |_| win::set_current_thread_priority(options.priority))
+        .build()
+    {
         Ok(pool) => pool,
         Err(_) => return run(shared, options, work),
     };
@@ -711,6 +717,25 @@ mod tests {
         });
         assert_eq!(shared.status(0), Status::Failed);
         assert_eq!(std::fs::read_to_string(&input).unwrap(), "original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_thread_of_the_image_pool_has_the_batch_priority() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let dir = std::env::temp_dir().join(format!("cf-batch-priority-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::new(jobs(&dir, 1));
+        let seen = Mutex::new(Vec::new());
+        let options = RunOptions { workers: 1, keep_dates: false, cpu_threads: 2, priority: win::Priority::BelowNormal, only_smaller: false, existing: Existing::Rename };
+        run_in_pool(&shared, options, &|_, temp, _| {
+            // One worker, two threads: the second only ever helps.
+            *seen.lock().unwrap() = rayon::broadcast(|_| unsafe { GetThreadPriority(GetCurrentThread()) });
+            std::fs::write(temp, "x")?;
+            Ok(Outcome::default())
+        });
+        assert_eq!(*seen.lock().unwrap(), vec![THREAD_PRIORITY_BELOW_NORMAL; 2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

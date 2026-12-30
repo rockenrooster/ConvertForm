@@ -39,6 +39,7 @@ pub(super) fn gif_to_webp(data: &[u8], options: &ImageOptions) -> Result<Option<
     let (mut time, mut frames) = (0i32, 0u32);
     let mut note = None;
     loop {
+        super::go_on()?;
         let frame = match decoder.read_next_frame() {
             Ok(Some(frame)) => frame,
             Ok(None) => break,

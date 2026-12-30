@@ -28,6 +28,8 @@ fn status_cell(ui: &mut egui::Ui, tab: &Tab, index: usize, accent: Color32) {
     };
     let message = batch.message(index);
     let response = match batch.status(index) {
+        Status::Pending if batch.canceled() => ui.label(RichText::new("Not started").color(theme::FAINT)),
+        Status::Running if batch.canceled() => ui.label(RichText::new("Stopping…").color(theme::CAUTION)),
         Status::Pending => ui.label(RichText::new("Waiting").color(theme::FAINT)),
         Status::Running => {
             let fraction = batch.fraction(index);

@@ -25,6 +25,10 @@
 extern uint8_t *cf_rust_alloc(size_t size);
 extern void cf_rust_free(uint8_t *p, size_t size);
 
+/* Whether the batch this thread works for was stopped (stop.rs). The flag is read once, on the converting thread. */
+extern const void *cf_stop_flag(void);
+extern int cf_stop_requested(const void *flag);
+
 /* Pictures over this many pixels are refused before any pixels are allocated (MAX_PIXELS in cf-core's image module). */
 #define CF_MAX_PIXELS 1000000000ull
 
@@ -193,6 +197,12 @@ static const char *webp_error_text(WebPEncodingError error) {
     }
 }
 
+/* libwebp's progress report: 0 ends the encode. */
+static int webp_go_on(int percent, const WebPPicture *picture) {
+    (void)percent;
+    return !cf_stop_requested(picture->user_data);
+}
+
 static int webp_config(WebPConfig *config, const CfWebpOptions *options) {
     if (!WebPConfigPreset(config, WEBP_PRESET_DEFAULT, options->quality)) return 0;
     config->method = options->method < 0 ? 0 : (options->method > 6 ? 6 : options->method);
@@ -245,6 +255,8 @@ int cf_webp_encode(const uint8_t *pixels, uint32_t width, uint32_t height, uint3
     WebPMemoryWriterInit(&writer);
     picture.writer = webp_writer;
     picture.custom_ptr = &writer;
+    picture.progress_hook = webp_go_on;
+    picture.user_data = (void *)cf_stop_flag();
     ok = WebPEncode(&config, &picture);
     WebPEncodingError error = picture.error_code;
     WebPPictureFree(&picture);
@@ -322,6 +334,8 @@ int cf_webp_encode_yuv420(const uint8_t *y, const uint8_t *u, const uint8_t *v, 
     WebPMemoryWriterInit(&writer);
     picture.writer = webp_writer;
     picture.custom_ptr = &writer;
+    picture.progress_hook = webp_go_on;
+    picture.user_data = (void *)cf_stop_flag();
     int ok = WebPEncode(&config, &picture);
     WebPEncodingError error = picture.error_code;
     /* Not WebPPictureFree: the planes do not belong to the picture. */
@@ -859,15 +873,29 @@ static void jxl_add_metadata(JxlEncoder *encoder, const CfMeta *meta) {
     JxlEncoderCloseBoxes(encoder);
 }
 
+/* libjxl's thread runner, which starts no further step once the batch was stopped: the encoder ends with an error. */
+typedef struct {
+    void *threads;
+    const void *stop;
+} JxlRunner;
+
+static JxlParallelRetCode jxl_run(void *runner_opaque, void *jpegxl_opaque, JxlParallelRunInit init, JxlParallelRunFunction func,
+                                  uint32_t start, uint32_t end) {
+    const JxlRunner *runner = (const JxlRunner *)runner_opaque;
+    if (cf_stop_requested(runner->stop)) return JXL_PARALLEL_RET_RUNNER_ERROR;
+    return JxlThreadParallelRunner(runner->threads, jpegxl_opaque, init, func, start, end);
+}
+
 int cf_jxl_encode(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t channels, const CfJxlOptions *options, const CfMeta *meta,
                   uint8_t **out, size_t *out_size, char *err, size_t errlen) {
     *out = NULL;
     *out_size = 0;
     JxlEncoder *encoder = JxlEncoderCreate(NULL);
     void *runner = JxlThreadParallelRunnerCreate(NULL, options->threads > 0 ? (size_t)options->threads : 1);
+    JxlRunner stoppable = {runner, cf_stop_flag()};
     int rc = -1;
     if (!encoder || !runner) goto done;
-    if (JxlEncoderSetParallelRunner(encoder, JxlThreadParallelRunner, runner) != JXL_ENC_SUCCESS) goto done;
+    if (JxlEncoderSetParallelRunner(encoder, jxl_run, &stoppable) != JXL_ENC_SUCCESS) goto done;
     int lossless = options->distance <= 0.0f;
     JxlBasicInfo info;
     JxlEncoderInitBasicInfo(&info);
@@ -909,9 +937,10 @@ int cf_jxl_from_jpeg(const uint8_t *jpeg, size_t size, int effort, int threads, 
     *out_size = 0;
     JxlEncoder *encoder = JxlEncoderCreate(NULL);
     void *runner = JxlThreadParallelRunnerCreate(NULL, threads > 0 ? (size_t)threads : 1);
+    JxlRunner stoppable = {runner, cf_stop_flag()};
     int rc = -1;
     if (!encoder || !runner) goto done;
-    if (JxlEncoderSetParallelRunner(encoder, JxlThreadParallelRunner, runner) != JXL_ENC_SUCCESS) goto done;
+    if (JxlEncoderSetParallelRunner(encoder, jxl_run, &stoppable) != JXL_ENC_SUCCESS) goto done;
     if (JxlEncoderStoreJPEGMetadata(encoder, JXL_TRUE) != JXL_ENC_SUCCESS) goto done;
     JxlEncoderFrameSettings *settings = JxlEncoderFrameSettingsCreate(encoder, NULL);
     if (!settings) goto done;

@@ -1279,8 +1279,9 @@ pub fn split_args(text: &str) -> Vec<String> {
     out
 }
 
-/// Finds black bars by sampling the video at several points; None when there are none worth removing.
-pub fn detect_crop(input: &Path, info: &MediaInfo, priority: Priority) -> Option<(u32, u32, u32, u32)> {
+/// Finds black bars by sampling the video at several points; None when there are none worth removing, or once
+/// `stopped` says so.
+pub fn detect_crop(input: &Path, info: &MediaInfo, priority: Priority, stopped: &dyn Fn() -> bool) -> Option<(u32, u32, u32, u32)> {
     let video = info.video()?;
     let duration = info.duration;
     if duration <= 0.0 || video.width == 0 {
@@ -1288,6 +1289,9 @@ pub fn detect_crop(input: &Path, info: &MediaInfo, priority: Priority) -> Option
     }
     let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
     for k in 1..=6 {
+        if stopped() {
+            return None;
+        }
         let at = duration * k as f64 / 7.0;
         let args: Vec<String> = [
             "-hide_banner".to_string(),
@@ -1457,7 +1461,7 @@ pub fn convert_file(job: &Job, temp: &Path, options: &VideoOptions, ctx: &Ctx, j
     if info.video().is_none() && !info.has_audio() {
         return Err(Error::msg("The file has no video or audio."));
     }
-    let crop = if options.crop == Crop::Auto && options.codec != VideoCodec::Copy { detect_crop(&job.input.path, &info, options.priority) } else { None };
+    let crop = if options.crop == Crop::Auto && options.codec != VideoCodec::Copy { detect_crop(&job.input.path, &info, options.priority, &|| ctx.canceled()) } else { None };
     let limit = (options.target_mb as f64 * 1_000_000.0) as u64;
     let (mut aim, mut tries) = (1.0, 0);
     let mut plan = loop {

@@ -4,6 +4,11 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+- Stop answers at once: the button turns into an amber "Stopping…", with how many files are still to end, and the list
+  marks the files being stopped and those that were not started. It looked as if nothing had happened before.
+- Stopping is quicker: WebP and JPEG XL pictures end in the middle of their encoding, other pictures at their next step,
+  instead of being converted to the end first (eight 24-megapixel photos to JPEG XL: under half a second, not 7 to 13).
+
 ## 0.1.0.10
 
 - Security: opening a HEIC photo loaded every DLL in the root of the current drive, in all versions so far. A USB stick

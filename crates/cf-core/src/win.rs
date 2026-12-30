@@ -28,8 +28,8 @@ use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-    THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetPriorityClass, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL,    THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -253,6 +253,12 @@ pub fn set_current_thread_priority(priority: Priority) {
         Priority::Normal => THREAD_PRIORITY_NORMAL,
     };
     unsafe { SetThreadPriority(GetCurrentThread(), level) };
+}
+
+/// The window's thread goes before every other thread of the app. The codecs start threads of their own (JPEG XL, HEIF,
+/// AVIF, WebP), at normal priority whatever the workers have: with every core busy, a click must not wait behind them.
+pub fn put_window_thread_first() {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 pub fn set_process_priority(priority: Priority) {

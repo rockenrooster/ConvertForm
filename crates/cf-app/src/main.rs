@@ -79,6 +79,7 @@ fn gui(args: Vec<String>) {
         Some(dev) => format!("{PRODUCT_NAME} (dev: {dev})"),
         None => PRODUCT_NAME.to_string(),
     };
+    win::put_window_thread_first();
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon_48.rgba").to_vec(), width: 48, height: 48 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
