@@ -4,6 +4,8 @@ Notes for each version, newest first. The app shows the notes of the versions af
 
 ## Unreleased
 
+## 0.1.0.11
+
 - Stop answers at once: the button turns into an amber "Stopping…", with how many files are still to end, and the list
   marks the files being stopped and those that were not started. It looked as if nothing had happened before.
 - Stopping is quicker: WebP and JPEG XL pictures end in the middle of their encoding, other pictures at their next step,
